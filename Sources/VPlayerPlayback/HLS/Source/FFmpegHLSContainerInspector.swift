@@ -199,12 +199,13 @@ private final class SourceInspectionState: @unchecked Sendable {
             let observedRate = MediaRational(num: track.frame_rate_num, den: track.frame_rate_den)
             let rate = try HLSSourceVideoProjection.reconcile(parameterSet: format.frameRate, container: Optional<MediaRational>.none, parser: observedRate)
             let interlaced = track.interlaced_frames > 0 || track.container_field_order == 2
-            let contradiction = (flags.progressiveOnly && interlaced) || (flags.interlacedOnly && track.container_field_order == 1) ||
+            let contradiction = (flags.progressiveOnly && (interlaced || flags.interlacedOnly)) ||
+                (flags.interlacedOnly && track.container_field_order == 1) ||
                 (track.container_field_order == 1 && track.interlaced_frames > 0)
             let scan: HLSScanEvidence
             if contradiction { scan = .contradictory }
             else if interlaced || flags.interlacedOnly { scan = .interlaced }
-            else if flags.progressiveOnly || track.progressive_frames >= 8 { scan = .progressive }
+            else if flags.progressiveOnly || flags.frameCodedWithoutFieldSignaling || track.progressive_frames >= 8 { scan = .progressive }
             else { scan = .unknown }
             let profileMatches = track.profile < 0 || (track.profile & 255) == Int32(proof.profileIDC)
             let range: HLSVideoRange?

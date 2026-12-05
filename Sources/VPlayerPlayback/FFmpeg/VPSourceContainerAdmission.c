@@ -282,7 +282,7 @@ static int ts_admit(const uint8_t *p,size_t n,int prefix,int (*interrupt)(void *
     unsigned pmt=8192, program=0, streams=0, video=0, observed_count=0;
     uint8_t pat_copy[184],pmt_copy[184]; size_t pat_size=0,pmt_size=0;
     unsigned stream_pids[8]={0},observed_pids[8]={0};
-    size_t latest_pat=SIZE_MAX, acquisition=SIZE_MAX;
+    size_t latest_pat=SIZE_MAX, latest_pmt=SIZE_MAX, acquisition=SIZE_MAX, reversed_acquisition=SIZE_MAX;
     /* Discover one exact PAT before interpreting any other PID. No bytes are
      * forwarded to native code until BOTH bounded passes have succeeded. */
     for (size_t o=0;o<n;o+=188) {
@@ -321,7 +321,12 @@ static int ts_admit(const uint8_t *p,size_t n,int prefix,int (*interrupt)(void *
         if (payload<0) return ts_failure(view,VP_SOURCE_ADMISSION_STRUCTURE,-EINVAL);
         view->pid=(int)pid;
         if (!payload) continue;
-        if (pid==0) { latest_pat=o; continue; }
+        if (pid==0) {
+            latest_pat=o;
+            if (reversed_acquisition==SIZE_MAX && latest_pmt!=SIZE_MAX &&
+                o-latest_pmt<(VP_SOURCE_TS_HEADER_BYTES/188-1)*188) reversed_acquisition=latest_pmt;
+            continue;
+        }
         if (pid==pmt) {
             const uint8_t *section; size_t length;
             if (ts_single_section(q,head,2,&section,&length)<0) return ts_failure(view,VP_SOURCE_ADMISSION_STRUCTURE,-EINVAL);
@@ -352,6 +357,7 @@ static int ts_admit(const uint8_t *p,size_t n,int prefix,int (*interrupt)(void *
             }
             /* Pinned handle_packets stops before packet number nb_packets:
              * with 32768/188=174, only indexes 0...172 are inspected. */
+            latest_pmt=o;
             if (acquisition==SIZE_MAX && latest_pat!=SIZE_MAX &&
                 o-latest_pat<(VP_SOURCE_TS_HEADER_BYTES/188-1)*188) acquisition=latest_pat;
         } else if (pid!=17 && pid!=8191 && !vp_source_ignored_si(pid)) {
@@ -369,6 +375,11 @@ static int ts_admit(const uint8_t *p,size_t n,int prefix,int (*interrupt)(void *
         while (j<streams && stream_pids[j]!=observed_pids[i]) j++;
         if (j==streams) { view->pid=(int)observed_pids[i]; view->packet_offset=SIZE_MAX; return ts_failure(view,VP_SOURCE_ADMISSION_UNKNOWN_PID,-EINVAL); }
     }
+    if (reversed_acquisition!=SIZE_MAX &&
+        (acquisition==SIZE_MAX ||
+         (acquisition>reversed_acquisition &&
+          acquisition-reversed_acquisition>=(VP_SOURCE_TS_HEADER_BYTES/188-1)*188)))
+        acquisition=reversed_acquisition;
     if (prefix && acquisition==SIZE_MAX) return ts_failure(view,VP_SOURCE_ADMISSION_ACQUISITION,-EINVAL);
     view->start_offset=prefix?acquisition:0;
     view->packet_offset=0; view->pid=-1; return 0;

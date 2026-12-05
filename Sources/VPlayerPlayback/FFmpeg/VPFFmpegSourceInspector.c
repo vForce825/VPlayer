@@ -35,6 +35,8 @@ typedef struct {
     VPFFSourceInterrupt interrupt; void *context;
     VPSourceTSTails tails;
     int is_ts;
+    int has_pat_preamble;
+    size_t pat_preamble_offset;
     VPFFSourceDiagnostic *diagnostic;
 } SourceInput;
 static int source_interrupt(void *opaque) {
@@ -50,22 +52,79 @@ static int prepare_ts_tails(SourceInput *input,int prefix) {
     }
     return result==-ECANCELED?AVERROR_EXIT:result==-EINVAL?AVERROR_INVALIDDATA:result;
 }
+static void prepare_ts_pat_preamble(SourceInput *input) {
+    /* Bounded by the same native header window as ts_admit (indexes 0...172).
+     * When PMT precedes the first PAT with no later PMT in the window, serve
+     * that already-validated PAT packet at virtual offset 0 and mask its
+     * duplicate slot to a TS null packet without mutating input->bytes. */
+    size_t limit=(VP_SOURCE_TS_HEADER_BYTES/188u-1u)*188u;
+    size_t window=input->size<limit?input->size:limit;
+    size_t first_pat=SIZE_MAX;
+    unsigned pmt_pid=8192;
+    for (size_t o=0;o<window;o+=188) {
+        const uint8_t *q=input->bytes+o;
+        unsigned pid=((q[1]&31u)<<8)|q[2];
+        if (pid!=0 || !(q[3]&0x10)) continue;
+        size_t head=4;
+        if (q[3]&0x20) head+=1+q[4];
+        if (head>=188) continue;
+        size_t pointer=q[head++];
+        if (pointer>=188-head) continue;
+        head+=pointer;
+        if (188-head<12) continue;
+        size_t length=3+(((size_t)q[head+1]&15)<<8)+q[head+2];
+        if (length<12 || length>188-head) continue;
+        for (size_t k=8;k+4<=length-4;k+=4) {
+            unsigned program=((unsigned)q[head+k]<<8)|q[head+k+1];
+            if (program) { pmt_pid=(((unsigned)q[head+k+2]&31u)<<8)|q[head+k+3]; break; }
+        }
+        if (pmt_pid<8192) { first_pat=o; break; }
+    }
+    if (first_pat==SIZE_MAX || first_pat==0) return;
+    int has_pmt_before=0,has_pmt_after=0;
+    for (size_t o=0;o<window;o+=188) {
+        if (o==first_pat) continue;
+        const uint8_t *q=input->bytes+o;
+        unsigned pid=((q[1]&31u)<<8)|q[2];
+        if (pid!=pmt_pid || !(q[3]&0x10)) continue;
+        size_t head=4;
+        if (q[3]&0x20) head+=1+q[4];
+        if (head>=188) continue;
+        if (o<first_pat) has_pmt_before=1;
+        else { has_pmt_after=1; break; }
+    }
+    if (has_pmt_before && !has_pmt_after) {
+        input->has_pat_preamble=1;
+        input->pat_preamble_offset=first_pat;
+    }
+}
 static int source_read(void *opaque,uint8_t *buffer,int capacity) {
     SourceInput *input=opaque;
     if (source_interrupt(input)) return AVERROR_EXIT;
-    if (input->position>=input->size) return AVERROR_EOF;
-    size_t count=input->size-input->position;
+    size_t preamble=input->has_pat_preamble?188u:0u;
+    size_t total=input->size+preamble;
+    if (input->position>=total) return AVERROR_EOF;
+    size_t count=total-input->position;
     if (count>(size_t)capacity) count=(size_t)capacity;
     if (!input->is_ts) memcpy(buffer,input->bytes+input->position,count);
     else {
         size_t copied=0;
         while (copied<count) {
             if (source_interrupt(input)) return AVERROR_EXIT;
-            size_t absolute=input->position+copied, packet=absolute-absolute%188, within=absolute%188;
+            size_t absolute=input->position+copied;
+            if (absolute<preamble) {
+                size_t amount=preamble-absolute; if (amount>count-copied) amount=count-copied;
+                memcpy(buffer+copied,input->bytes+input->pat_preamble_offset+absolute,amount);
+                copied+=amount;
+                continue;
+            }
+            size_t source_abs=absolute-preamble;
+            size_t packet=source_abs-source_abs%188, within=source_abs%188;
             size_t amount=188-within; if (amount>count-copied) amount=count-copied;
             unsigned pid=((input->bytes[packet+1]&31u)<<8)|input->bytes[packet+2];
-            int withheld=vp_source_ts_packet_withheld(&input->tails,pid,packet);
-            if (!withheld) memcpy(buffer+copied,input->bytes+absolute,amount);
+            int withheld=(input->has_pat_preamble && packet==input->pat_preamble_offset) ||
+                vp_source_ts_packet_withheld(&input->tails,pid,packet);
+            if (!withheld) memcpy(buffer+copied,input->bytes+source_abs,amount);
             else for (size_t j=0;j<amount;j++) { size_t k=within+j; buffer[copied+j]=k==0?0x47:k==1?0x1f:k==2?0xff:k==3?0x10:0xff; }
             copied+=amount;
         }
@@ -75,10 +134,11 @@ static int source_read(void *opaque,uint8_t *buffer,int capacity) {
 static int64_t source_seek(void *opaque,int64_t offset,int whence) {
     SourceInput *i=opaque;
     if (source_interrupt(i)) return AVERROR_EXIT;
-    if (whence==AVSEEK_SIZE) return (int64_t)i->size;
+    size_t total=i->size+(i->has_pat_preamble?188u:0u);
+    if (whence==AVSEEK_SIZE) return (int64_t)total;
     whence&=~AVSEEK_FORCE;
-    int64_t base=whence==SEEK_SET?0:whence==SEEK_CUR?(int64_t)i->position:whence==SEEK_END?(int64_t)i->size:-1;
-    if (base<0 || offset < -base || offset>(int64_t)i->size-base) return AVERROR(EINVAL);
+    int64_t base=whence==SEEK_SET?0:whence==SEEK_CUR?(int64_t)i->position:whence==SEEK_END?(int64_t)total:-1;
+    if (base<0 || offset < -base || offset>(int64_t)total-base) return AVERROR(EINVAL);
     i->position=(size_t)(base+offset); return (int64_t)i->position;
 }
 static int deny_io(AVFormatContext *f,AVIOContext **io,const char *url,int flags,AVDictionary **options) {
@@ -395,6 +455,7 @@ int32_t vp_ffmpeg_inspect_source_bytes_with_completeness_and_diagnostics(const u
         diagnostic->reason=result==AVERROR_EXIT?VPFF_SOURCE_REASON_CANCELLED:VPFF_SOURCE_REASON_PES_TAIL;
         return source_result(diagnostic,result);
     }
+    if (*kind==1) prepare_ts_pat_preamble(&input);
     if (source_interrupt(&input)) return source_result(diagnostic,AVERROR_EXIT);
     diagnostic->stage=VPFF_SOURCE_STAGE_DEMUX_OPEN;
     diagnostic->packet_index=-1; diagnostic->pid=-1;
@@ -481,8 +542,9 @@ int32_t vp_ffmpeg_inspect_source_bytes_with_completeness_and_diagnostics(const u
         result=av_read_frame(format,packet);
         if (result==AVERROR_EOF) { reached_eof=1; break; }
         if (result<0) goto cleanup;
-        if (input.is_ts && packet->pos>=0 && (uint64_t)packet->pos<input.size)
-            diagnostic->packet_index=(int32_t)((view.start_offset+(size_t)packet->pos)/188);
+        size_t preamble=input.has_pat_preamble?188u:0u;
+        if (input.is_ts && packet->pos>=(int64_t)preamble && (uint64_t)packet->pos-preamble<input.size)
+            diagnostic->packet_index=(int32_t)((view.start_offset+((size_t)packet->pos-preamble))/188);
         if (packet->stream_index>=0 && packet->stream_index<SOURCE_MAX_TRACKS) diagnostic->stream_index=packet->stream_index;
         if (format->nb_streams!=track_count || packet->stream_index<0 || (unsigned)packet->stream_index>=format->nb_streams || packet->size<=0 ||
             packet->size>(int)SOURCE_MAX_AU || (size_t)packet->size>SOURCE_MAX_BYTES-packet_bytes || (packet->flags&AV_PKT_FLAG_CORRUPT)) { result=AVERROR_INVALIDDATA; goto cleanup; }

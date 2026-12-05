@@ -60,6 +60,55 @@ final class VideoAccessUnitInspectorTests: XCTestCase {
         }
     }
 
+    func testHEVCSourceScanFlagsRespectPTLAndVUIFieldSignaling() throws {
+        let frameCodedUnspecified = hevcSPS(progressiveSource: false, interlacedSource: false, frameOnlyConstraint: false)
+        let frameCodedFormat = try VideoSequenceParameterSetInspector.sourceFormat(Array(frameCodedUnspecified), codec: .hevc)
+        XCTAssertEqual(frameCodedFormat.fieldSeqFlag, false)
+        XCTAssertEqual(frameCodedFormat.frameFieldInfoPresentFlag, false)
+        let frameCodedScan = try VideoSequenceParameterSetInspector.sourceScanFlags(Array(frameCodedUnspecified), codec: .hevc)
+        XCTAssertFalse(frameCodedScan.progressiveOnly)
+        XCTAssertFalse(frameCodedScan.interlacedOnly)
+        XCTAssertTrue(frameCodedScan.frameCodedWithoutFieldSignaling)
+
+        // When VUI is absent, H.265 Annex E.3.1 infers field_seq_flag = 0 and frame_field_info_present_flag = 0.
+        let withoutVUI = hevcSPS(progressiveSource: false, interlacedSource: false, frameOnlyConstraint: false, vuiPresent: false)
+        let withoutVUIScan = try VideoSequenceParameterSetInspector.sourceScanFlags(Array(withoutVUI), codec: .hevc)
+        XCTAssertFalse(withoutVUIScan.progressiveOnly)
+        XCTAssertFalse(withoutVUIScan.interlacedOnly)
+        XCTAssertTrue(withoutVUIScan.frameCodedWithoutFieldSignaling)
+
+        // frame_field_info_present_flag = 1 allows interlaced pic_timing SEI and must stay unknown.
+        let withFrameFieldInfo = hevcSPS(progressiveSource: false, interlacedSource: false, frameOnlyConstraint: false,
+                                         frameFieldInfoPresentFlag: true)
+        let withFrameFieldInfoScan = try VideoSequenceParameterSetInspector.sourceScanFlags(Array(withFrameFieldInfo), codec: .hevc)
+        XCTAssertFalse(withFrameFieldInfoScan.progressiveOnly)
+        XCTAssertFalse(withFrameFieldInfoScan.interlacedOnly)
+        XCTAssertFalse(withFrameFieldInfoScan.frameCodedWithoutFieldSignaling)
+
+        // Mixed PTL (prog=1, inter=1) must remain unknown even when VUI field flags are 0.
+        let mixedPTL = hevcSPS(progressiveSource: true, interlacedSource: true)
+        let mixedScan = try VideoSequenceParameterSetInspector.sourceScanFlags(Array(mixedPTL), codec: .hevc)
+        XCTAssertFalse(mixedScan.progressiveOnly)
+        XCTAssertFalse(mixedScan.interlacedOnly)
+        XCTAssertFalse(mixedScan.frameCodedWithoutFieldSignaling)
+
+        // field_seq_flag = 1 indicates field-coded interlaced content.
+        let fieldSeq = hevcSPS(progressiveSource: false, interlacedSource: false,
+                               fieldSeqFlag: true, frameFieldInfoPresentFlag: true)
+        let fieldSeqScan = try VideoSequenceParameterSetInspector.sourceScanFlags(Array(fieldSeq), codec: .hevc)
+        XCTAssertFalse(fieldSeqScan.progressiveOnly)
+        XCTAssertTrue(fieldSeqScan.interlacedOnly)
+        XCTAssertFalse(fieldSeqScan.frameCodedWithoutFieldSignaling)
+
+        // Explicit progressive PTL combined with field_seq_flag = 1 exposes both flags for contradiction checks.
+        let contradictory = hevcSPS(progressiveSource: true, interlacedSource: false,
+                                    fieldSeqFlag: true, frameFieldInfoPresentFlag: true)
+        let contradictoryScan = try VideoSequenceParameterSetInspector.sourceScanFlags(Array(contradictory), codec: .hevc)
+        XCTAssertTrue(contradictoryScan.progressiveOnly)
+        XCTAssertTrue(contradictoryScan.interlacedOnly)
+        XCTAssertFalse(contradictoryScan.frameCodedWithoutFieldSignaling)
+    }
+
     @MainActor
     func testHEVCSourceTimingCannotReplaceMissingSDKEndQuantum() throws {
         let sps = hevcSPS(pocProportionalToTiming: true)
@@ -1167,7 +1216,12 @@ private func hevcSPS(
     colorDescriptionPresent: Bool = true,
     pocProportionalToTiming: Bool? = false,
     ticksPerPOCMinusOne: UInt32 = 0,
-    progressiveSource: Bool = true
+    progressiveSource: Bool = true,
+    interlacedSource: Bool = false,
+    frameOnlyConstraint: Bool = true,
+    vuiPresent: Bool = true,
+    fieldSeqFlag: Bool = false,
+    frameFieldInfoPresentFlag: Bool = false
 ) -> Data {
     var bits = TestBitWriter()
     bits.write(0, count: 4) // sps_video_parameter_set_id
@@ -1178,9 +1232,9 @@ private func hevcSPS(
     bits.write(2, count: 5) // Main 10 profile
     bits.write(0, count: 32) // compatibility flags
     bits.write(progressiveSource ? 1 : 0, count: 1) // progressive_source_flag
-    bits.write(0, count: 1) // interlaced_source_flag
+    bits.write(interlacedSource ? 1 : 0, count: 1) // interlaced_source_flag
     bits.write(0, count: 1) // non_packed_constraint_flag
-    bits.write(1, count: 1) // frame_only_constraint_flag
+    bits.write(frameOnlyConstraint ? 1 : 0, count: 1) // frame_only_constraint_flag
     bits.write(0, count: 44)
     bits.write(153, count: 8)
     bits.writeUE(0) // sps_seq_parameter_set_id
@@ -1218,17 +1272,21 @@ private func hevcSPS(
     bits.write(0, count: 1) // long_term_ref_pics_present_flag
     bits.write(0, count: 1) // sps_temporal_mvp_enabled_flag
     bits.write(1, count: 1) // strong_intra_smoothing_enabled_flag
-    bits.write(1, count: 1) // vui_parameters_present_flag
-    writeHEVCVUI(
-        &bits,
-        colorPrimaries: colorPrimaries,
-        colorTransfer: colorTransfer,
-        colorMatrix: colorMatrix,
-        chromaLocationType: chromaLocationType,
-        colorDescriptionPresent: colorDescriptionPresent,
-        pocProportionalToTiming: pocProportionalToTiming,
-        ticksPerPOCMinusOne: ticksPerPOCMinusOne
-    )
+    bits.write(vuiPresent ? 1 : 0, count: 1) // vui_parameters_present_flag
+    if vuiPresent {
+        writeHEVCVUI(
+            &bits,
+            colorPrimaries: colorPrimaries,
+            colorTransfer: colorTransfer,
+            colorMatrix: colorMatrix,
+            chromaLocationType: chromaLocationType,
+            colorDescriptionPresent: colorDescriptionPresent,
+            pocProportionalToTiming: pocProportionalToTiming,
+            ticksPerPOCMinusOne: ticksPerPOCMinusOne,
+            fieldSeqFlag: fieldSeqFlag,
+            frameFieldInfoPresentFlag: frameFieldInfoPresentFlag
+        )
+    }
     bits.write(0, count: 1) // sps_extension_present_flag
     return makeHEVCNAL(type: 33, rbsp: bits.finishRBSP())
 }
@@ -1297,7 +1355,9 @@ private func writeHEVCVUI(
     chromaLocationType: UInt32?,
     colorDescriptionPresent: Bool = true,
     pocProportionalToTiming: Bool? = false,
-    ticksPerPOCMinusOne: UInt32 = 0
+    ticksPerPOCMinusOne: UInt32 = 0,
+    fieldSeqFlag: Bool = false,
+    frameFieldInfoPresentFlag: Bool = false
 ) {
     bits.write(1, count: 1)
     bits.write(1, count: 8)
@@ -1317,8 +1377,8 @@ private func writeHEVCVUI(
         bits.writeUE(chromaLocationType)
     }
     bits.write(0, count: 1) // neutral_chroma_indication_flag
-    bits.write(0, count: 1) // field_seq_flag
-    bits.write(0, count: 1) // frame_field_info_present_flag
+    bits.write(fieldSeqFlag ? 1 : 0, count: 1) // field_seq_flag
+    bits.write(frameFieldInfoPresentFlag ? 1 : 0, count: 1) // frame_field_info_present_flag
     bits.write(0, count: 1) // default_display_window_flag
     bits.write(pocProportionalToTiming == nil ? 0 : 1, count: 1) // vui_timing_info_present_flag
     if let pocProportionalToTiming {
@@ -1403,5 +1463,26 @@ private struct TestBitWriter {
         write(1, count: 1)
         if usedBits != 0 { write(0, count: 8 - usedBits) }
         return Data(bytes)
+    }
+}
+
+enum SyntheticHEVCTestFixture {
+    static func frameCodedUnspecifiedPTLAccessUnit(colorTransfer: UInt8 = 18) -> Data {
+        annexB([
+            hevcVPS(),
+            hevcSPS(
+                colorPrimaries: 9,
+                colorTransfer: colorTransfer,
+                colorMatrix: 9,
+                pocProportionalToTiming: true,
+                progressiveSource: false,
+                interlacedSource: false,
+                frameOnlyConstraint: false,
+                fieldSeqFlag: false,
+                frameFieldInfoPresentFlag: false
+            ),
+            hevcPPS(),
+            hevcSlice(nalType: 19),
+        ])
     }
 }

@@ -264,6 +264,45 @@ int inspect_native_initialization(const uint8_t *bytes, size_t size) {
             self.assertEqual(view.reason, 0 if index == 172 else 8)
             self.assertEqual(self.admitted_view(source, 0)[0], 0)
 
+    def test_prefix_accepts_pmt_before_pat_within_native_header_window(self):
+        data = self.ordinary_ts()
+        pat, pmt = data[188:376], data[376:564]
+        null = bytes.fromhex('47 1F FF 10') + bytes([255]) * 184
+        for index in [1, 172, 173]:
+            source = pmt + null * (index - 1) + pat
+            result, view = self.admitted_view(source, 1)
+            self.assertEqual(result, 0 if index <= 172 else -errno.EINVAL)
+            self.assertEqual(view.reason, 0 if index <= 172 else 8)
+            if result == 0:
+                self.assertEqual(view.start_offset, 0)
+        # Leading media packets before a PMT-then-PAT pair start acquisition at PMT.
+        media = next(data[i:i + 188] for i in range(0, len(data), 188) if self.pid(data[i:i + 188]) == 256)
+        shifted = media * 5 + pmt + pat + media
+        result, view = self.admitted_view(shifted, 1)
+        self.assertEqual(result, 0)
+        self.assertEqual(view.start_offset, 5 * 188)
+        # When a native PAT-then-PMT pair exists in the same header window, it keeps priority.
+        pulse = pmt + pat + pmt + media
+        result, view = self.admitted_view(pulse, 1)
+        self.assertEqual(result, 0)
+        self.assertEqual(view.start_offset, 188)
+        # A much later PAT-then-PMT pair beyond the header window must not discard an earlier PMT-then-PAT pair.
+        later_pair = pmt + pat + media * 200 + pat + pmt + media
+        result, view = self.admitted_view(later_pair, 1)
+        self.assertEqual(result, 0)
+        self.assertEqual(view.start_offset, 0)
+
+    def test_acquisition_accepts_pmt_before_pat_with_hevc_headers(self):
+        tables = acquisition_tables()
+        pat, pmt = tables[:188], tables[188:]
+        media = acquisition_pes(ACQUISITION_HEVC)
+        self.assertEqual(self.acquisition_hint(pmt + pat + media), 0)
+        self.assertEqual(self.acquisition_hint(media + pmt + pat + media), 0)
+        # Headers that appear before the PMT-then-PAT admission window must still be ignored.
+        self.assertEqual(self.acquisition_hint(media + pmt + pat), 1)
+        far_pat = pmt + acquisition_packet(b'x', pid=8191) * 172 + pat + media
+        self.assertEqual(self.acquisition_hint(far_pat), 1)
+
     def test_stable_tables_reject_changed_identity_and_si_collisions(self):
         data = self.ordinary_ts()
         pat, pmt = data[188:376], data[376:564]

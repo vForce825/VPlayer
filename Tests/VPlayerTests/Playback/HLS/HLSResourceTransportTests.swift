@@ -211,6 +211,39 @@ final class HLSResourceTransportTests: XCTestCase {
         await assertProtocolStopped(fixture)
     }
 
+    func testDelayedPMTBeforePATWithUnspecifiedFrameCodedHEVCStopsAtFirstReadyMilestone() async throws {
+        // Purely synthetic HEVC Annex B access unit with PTL prog=0/inter=0/frame_only=0
+        // and VUI field_seq_flag=0/frame_field_info_present_flag=0.
+        let elementary = SyntheticHEVCTestFixture.frameCodedUnspecifiedPTLAccessUnit(colorTransfer: 18)
+        let body = AcquisitionTSFixture.make(
+            byteCount: 3 * AcquisitionTSFixture.mib,
+            patAt: AcquisitionTSFixture.mib + 188,
+            headersAt: AcquisitionTSFixture.mib + 1_880,
+            pmtBeforePAT: true,
+            elementaryPayload: elementary
+        )
+        let fixture = AcquisitionHTTPFixture(body: body, finishes: false)
+        defer { fixture.remove() }
+        let response = try await fetchCheckingDiagnosticRetirement(fixture.transport, fixture.request())
+        XCTAssertEqual(response.data, body.prefix(AcquisitionTSFixture.mib + 256 * 1_024))
+        XCTAssertEqual(response.completeness, .prefix)
+        XCTAssertEqual(fixture.startedRequests.count, 1)
+        let facts = try await FFmpegHLSContainerInspector().inspect(
+            data: response.data,
+            url: fixture.url,
+            deadline: HLSMonotonicClock.deadline(seconds: 10),
+            completeness: .prefix
+        )
+        XCTAssertEqual(facts.container, .mpegTS)
+        XCTAssertEqual(facts.video?.codec, .hevc)
+        XCTAssertEqual(facts.video?.scan, .progressive)
+        XCTAssertEqual(facts.video?.parameterSetsValidated, true)
+        XCTAssertEqual(facts.video?.width, 3_840)
+        XCTAssertEqual(facts.video?.height, 2_160)
+        XCTAssertEqual(facts.video?.videoRange, .hlg)
+        await assertProtocolStopped(fixture)
+    }
+
     func testReadyLowRateTSStopsBeforeOneMiBWithoutWaitingForUnknownLengthEOF() async throws {
         let body = AcquisitionTSFixture.make(byteCount: 16 * 1_024, headersAt: 376)
         let fixture = AcquisitionHTTPFixture(body: body, finishes: false)
@@ -476,7 +509,8 @@ private final class SourceHTTPProtocol: URLProtocol, @unchecked Sendable {
 // planner acceptance; those remain the full inspector's independent proof.
 enum AcquisitionTSFixture {
     static let mib = 1_024 * 1_024
-    static func make(byteCount: Int, patAt: Int? = 0, headersAt: Int?) -> Data {
+    static func make(byteCount: Int, patAt: Int? = 0, headersAt: Int?,
+                     pmtBeforePAT: Bool = false, elementaryPayload: Data? = nil) -> Data {
         let nullPacket = Data([0x47, 0x1f, 0xff, 0x10] + [UInt8](repeating: 0xff, count: 184))
         var data = Data(capacity: byteCount + 188)
         while data.count < byteCount {
@@ -488,13 +522,15 @@ enum AcquisitionTSFixture {
             let offset = ((patAt + 187) / 188) * 188
             let pat = psi(pid: 0, table: 0, body: [0, 1, 0xf0, 0])
             let pmt = psi(pid: 4096, table: 2, body: [0xe1, 0, 0xf0, 0, 0x24, 0xe1, 0, 0xf0, 0])
-            if offset + 376 <= data.count { data.replaceSubrange(offset..<offset + 376, with: pat + pmt) }
+            let tables = pmtBeforePAT ? (pmt + pat) : (pat + pmt)
+            if offset + 376 <= data.count { data.replaceSubrange(offset..<offset + 376, with: tables) }
         }
         if let headersAt {
             let offset = ((headersAt + 187) / 188) * 188
-            let elementary: [UInt8] = [0, 0, 1, 0x40, 1, 0x80, 0, 0, 1, 0x42, 1, 0x80,
-                                      0, 0, 1, 0x44, 1, 0x80, 0, 0, 1, 0x46, 1, 0x80]
-            let pes: [UInt8] = [0, 0, 1, 0xe0, 0, UInt8(elementary.count + 3), 0x80, 0, 0] + elementary
+            let elementary: [UInt8] = elementaryPayload.map(Array.init) ??
+                [0, 0, 1, 0x40, 1, 0x80, 0, 0, 1, 0x42, 1, 0x80,
+                 0, 0, 1, 0x44, 1, 0x80, 0, 0, 1, 0x46, 1, 0x80]
+            let pes: [UInt8] = [0, 0, 1, 0xe0, UInt8((elementary.count + 3) >> 8), UInt8((elementary.count + 3) & 0xff), 0x80, 0, 0] + elementary
             let adaptation = 183 - pes.count
             let packet = Data([0x47, 0x41, 0, 0x30, UInt8(adaptation), 0] +
                 [UInt8](repeating: 0xff, count: adaptation - 1) + pes)

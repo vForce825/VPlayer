@@ -147,6 +147,16 @@ struct SourceVideoSequenceFormat {
     let matrix: DemuxColorMatrix?
     let progressiveSourceFlag: Bool?
     let interlacedSourceFlag: Bool?
+    let fieldSeqFlag: Bool?
+    let frameFieldInfoPresentFlag: Bool?
+}
+
+struct SourceVideoScanFlags: Sendable, Equatable {
+    let progressiveOnly: Bool
+    let interlacedOnly: Bool
+    /// HEVC SPS PTL 未显式声明逐行或隔行（0/0），且 VUI 标明帧编码
+    /// （field_seq_flag == 0）且无逐帧场信令（frame_field_info_present_flag == 0）。
+    let frameCodedWithoutFieldSignaling: Bool
 }
 
 private enum VideoSPSColorInspectionMode {
@@ -169,7 +179,8 @@ enum VideoSequenceParameterSetInspector {
                 let parsed = try parseH264SPS(buffer, digest: VideoAccessUnitSHA256(bytes: buffer), colorMode: .sourceFacts)
                 return SourceVideoSequenceFormat(tier: .main, frameRate: parsed.vui.frameRate,
                     primaries: parsed.vui.primaries, transfer: parsed.vui.transfer, matrix: parsed.vui.matrix,
-                    progressiveSourceFlag: parsed.frameMBSOnly, interlacedSourceFlag: nil)
+                    progressiveSourceFlag: parsed.frameMBSOnly, interlacedSourceFlag: nil,
+                    fieldSeqFlag: nil, frameFieldInfoPresentFlag: nil)
             }
             guard bytes.count > 3, bytes[3] & 0xC0 == 0 else { throw VideoAccessUnitInspectionError.unsupportedSyntax }
             _ = try inspectHEVC(bytes, colorMode: .sourceFacts)
@@ -177,14 +188,31 @@ enum VideoSequenceParameterSetInspector {
             return SourceVideoSequenceFormat(tier: parsed.tier,
                 frameRate: parsed.vui.pocProportionalToTiming == true ? parsed.vui.frameRate : nil,
                 primaries: parsed.vui.primaries, transfer: parsed.vui.transfer, matrix: parsed.vui.matrix,
-                progressiveSourceFlag: parsed.vui.progressiveSourceFlag, interlacedSourceFlag: parsed.vui.interlacedSourceFlag)
+                progressiveSourceFlag: parsed.vui.progressiveSourceFlag, interlacedSourceFlag: parsed.vui.interlacedSourceFlag,
+                fieldSeqFlag: parsed.vui.fieldSeqFlag, frameFieldInfoPresentFlag: parsed.vui.frameFieldInfoPresentFlag)
         }
     }
-    static func sourceScanFlags(_ bytes: [UInt8], codec: VideoCodec) throws -> (progressiveOnly: Bool, interlacedOnly: Bool) {
+    static func sourceScanFlags(_ bytes: [UInt8], codec: VideoCodec) throws -> SourceVideoScanFlags {
         let format = try sourceFormat(bytes, codec: codec)
-        if codec == .h264 { return (format.progressiveSourceFlag == true, false) }
-        return (format.progressiveSourceFlag == true && format.interlacedSourceFlag == false,
-                format.interlacedSourceFlag == true && format.progressiveSourceFlag == false)
+        if codec == .h264 {
+            return SourceVideoScanFlags(
+                progressiveOnly: format.progressiveSourceFlag == true,
+                interlacedOnly: false,
+                frameCodedWithoutFieldSignaling: false
+            )
+        }
+        let progressiveOnly = format.progressiveSourceFlag == true && format.interlacedSourceFlag == false
+        let interlacedOnly = (format.interlacedSourceFlag == true && format.progressiveSourceFlag == false)
+            || format.fieldSeqFlag == true
+        let frameCodedWithoutFieldSignaling = format.progressiveSourceFlag == false
+            && format.interlacedSourceFlag == false
+            && format.fieldSeqFlag == false
+            && format.frameFieldInfoPresentFlag == false
+        return SourceVideoScanFlags(
+            progressiveOnly: progressiveOnly,
+            interlacedOnly: interlacedOnly,
+            frameCodedWithoutFieldSignaling: frameCodedWithoutFieldSignaling
+        )
     }
     static func inspectH264(_ bytes: [UInt8]) throws -> VideoSequenceParameterSetProof {
         try inspectH264(bytes, colorMode: .generatedMedia)
@@ -444,6 +472,8 @@ fileprivate protocol ParameterSetRecord {
 fileprivate struct ParsedVUI: Sendable, Hashable {
     var progressiveSourceFlag: Bool? = nil
     var interlacedSourceFlag: Bool? = nil
+    var fieldSeqFlag = false
+    var frameFieldInfoPresentFlag = false
     var sampleAspectRatio: MediaRational? = nil
     var frameRate: MediaRational? = nil
     var pocProportionalToTiming: Bool? = nil
@@ -1758,6 +1788,8 @@ private func parseHEVCSPS(
             maximumSubLayersMinusOne: maximumSubLayersMinusOne,
             colorMode: colorMode
         )
+        vui.fieldSeqFlag = parsed.fieldSeqFlag
+        vui.frameFieldInfoPresentFlag = parsed.frameFieldInfoPresentFlag
         vui.sampleAspectRatio = parsed.sampleAspectRatio
         vui.frameRate = parsed.frameRate
         vui.pocProportionalToTiming = parsed.pocProportionalToTiming
@@ -2025,9 +2057,9 @@ private func parseHEVCVUI(
         guard top == bottom else { throw VideoAccessUnitInspectionError.unsupportedSyntax }
         result.chromaLocation = try parseChromaLocation(top)
     }
-    _ = try reader.readFlag()
-    _ = try reader.readFlag()
-    _ = try reader.readFlag()
+    _ = try reader.readFlag() // neutral_chroma_indication_flag
+    result.fieldSeqFlag = try reader.readFlag()
+    result.frameFieldInfoPresentFlag = try reader.readFlag()
     if try reader.readFlag() {
         _ = try reader.readUE()
         _ = try reader.readUE()

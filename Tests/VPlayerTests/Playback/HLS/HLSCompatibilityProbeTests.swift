@@ -51,6 +51,151 @@ final class HLSCompatibilityProbeTests: XCTestCase {
         XCTAssertEqual(facts.audio.first?.channelMask, 3)
         XCTAssertEqual(facts.audio.first?.formatValidated, true)
     }
+    func testPMTBeforePATInCompleteTSAndLivePrefixInspectsAllTracksWithoutMutatingSource() async throws {
+        let inspector = FFmpegHLSContainerInspector()
+        let url = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "progressive-h264-aac", withExtension: "ts"))
+        let original = try Data(contentsOf: url)
+        let control = try await inspector.inspect(data: original, url: url, deadline: HLSMonotonicClock.deadline(seconds: 10))
+        // Keep only the single swapped (PMT, PAT) pair at the start of the stream so no later PMT falls inside probesize.
+        let reversedComplete = swapEveryAdjacentPATAndPMT(in: original)
+        let completeFacts = try await inspector.inspect(data: reversedComplete, url: url,
+            deadline: HLSMonotonicClock.deadline(seconds: 10), completeness: .complete)
+        XCTAssertEqual(completeFacts.container, control.container)
+        XCTAssertEqual(completeFacts.video, control.video)
+        XCTAssertEqual(completeFacts.audio, control.audio)
+        XCTAssertEqual(completeFacts.hasUnsupportedTracks, control.hasUnsupportedTracks)
+
+        // Also cover non-adjacent PMT -> null -> PAT separation within the native header window
+        // (progressive-h264-aac.ts places SDT at packet 0, swapped PMT at 1, swapped PAT at 2).
+        let nullPacket = Data([0x47, 0x1F, 0xFF, 0x10] + [UInt8](repeating: 0xFF, count: 184))
+        let separated = Data((0..<4).flatMap { _ in nullPacket })
+            + reversedComplete.subdata(in: 0..<376)
+            + Data((0..<20).flatMap { _ in nullPacket })
+            + reversedComplete.subdata(in: 376..<reversedComplete.count)
+        let separatedFacts = try await inspector.inspect(data: separated, url: url,
+            deadline: HLSMonotonicClock.deadline(seconds: 10), completeness: .complete)
+        XCTAssertEqual(separatedFacts.container, control.container)
+        XCTAssertEqual(separatedFacts.video, control.video)
+        XCTAssertEqual(separatedFacts.audio, control.audio)
+
+        let liveURL = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "task22-progressive-h264-aac-16s", withExtension: "ts"))
+        let liveOriginal = try Data(contentsOf: liveURL)
+        let reversedLivePrefix = swapEveryAdjacentPATAndPMT(in: Data(liveOriginal.dropFirst(3 * 188).prefix(1_048_576)))
+        let prefixFacts = try await inspector.inspect(data: reversedLivePrefix, url: liveURL,
+            deadline: HLSMonotonicClock.deadline(seconds: 10), completeness: .prefix)
+        XCTAssertEqual(prefixFacts.container, .mpegTS)
+        XCTAssertEqual(prefixFacts.video?.codec, .h264)
+        XCTAssertEqual(prefixFacts.video?.scan, .progressive)
+        XCTAssertEqual(prefixFacts.video?.parameterSetsValidated, true)
+        XCTAssertEqual(prefixFacts.video?.width, 1280)
+        XCTAssertEqual(prefixFacts.audio.first?.sampleRate, 48_000)
+        XCTAssertEqual(prefixFacts.audio.first?.channelCount, 2)
+        XCTAssertEqual(prefixFacts.audio.first?.formatValidated, true)
+    }
+    func testHEVCUnspecifiedPTLScanClassificationRespectsVUIFieldSignaling() async throws {
+        let inspector = FFmpegHLSContainerInspector()
+        let original = try sourceFixture("hevc-hlg.mp4")
+        let hvcCOffset = try XCTUnwrap(original.range(of: Data("hvcC".utf8))?.upperBound)
+        let spsOffset = try XCTUnwrap(original.range(of: Data([0x42, 0x01, 0x01]), in: hvcCOffset..<original.count)?.lowerBound)
+        let fielOffset = try XCTUnwrap(original.range(of: Data([0, 0, 0, 10]) + Data("fiel".utf8), in: spsOffset..<original.count)?.upperBound)
+        XCTAssertEqual(original[hvcCOffset + 6], 0x90)
+        XCTAssertEqual(original[spsOffset + 9], 0x90)
+        XCTAssertEqual(original[spsOffset + 35], 0x82)
+        XCTAssertEqual(original[fielOffset], 0x01)
+        XCTAssertEqual(original[fielOffset + 1], 0x00)
+
+        func mutated(ptlFlags: UInt8, vuiFieldBits: UInt8 = 0, fiel: (UInt8, UInt8) = (0x00, 0x00)) -> Data {
+            var copy = original
+            copy[hvcCOffset + 6] = ptlFlags
+            copy[spsOffset + 9] = ptlFlags
+            copy[spsOffset + 35] = original[spsOffset + 35] | vuiFieldBits
+            copy[fielOffset] = fiel.0
+            copy[fielOffset + 1] = fiel.1
+            return copy
+        }
+
+        // Unspecified PTL (prog=0, inter=0) with field_seq_flag=0 and frame_field_info_present_flag=0
+        // has no field coding or per-picture scan SEI; inspect as progressive frame-coded HEVC.
+        let frameCoded = try await inspector.inspect(
+            data: mutated(ptlFlags: 0x10),
+            url: URL(string: "https://example.test/hevc-frame-coded.mp4")!,
+            deadline: HLSMonotonicClock.deadline(seconds: 10)
+        )
+        XCTAssertEqual(frameCoded.video?.codec, .hevc)
+        XCTAssertEqual(frameCoded.video?.scan, .progressive)
+        XCTAssertEqual(frameCoded.video?.parameterSetsValidated, true)
+        XCTAssertEqual(frameCoded.video?.videoRange, .hlg)
+
+        // Explicit container interlaced field order still wins over unspecified frame-coded PTL.
+        let containerInterlaced = try await inspector.inspect(
+            data: mutated(ptlFlags: 0x10, fiel: (0x02, 0x09)),
+            url: URL(string: "https://example.test/hevc-container-interlaced.mp4")!,
+            deadline: HLSMonotonicClock.deadline(seconds: 10)
+        )
+        XCTAssertEqual(containerInterlaced.video?.scan, .interlaced)
+
+        // Unspecified PTL with frame_field_info_present_flag=1 can carry interlaced pic_timing SEI -> unknown.
+        let withFrameFieldInfo = try await inspector.inspect(
+            data: mutated(ptlFlags: 0x10, vuiFieldBits: 0x08),
+            url: URL(string: "https://example.test/hevc-pic-timing.mp4")!,
+            deadline: HLSMonotonicClock.deadline(seconds: 10)
+        )
+        XCTAssertEqual(withFrameFieldInfo.video?.scan, .unknown)
+
+        // Mixed PTL (prog=1, inter=1) must remain unknown.
+        let mixedPTL = try await inspector.inspect(
+            data: mutated(ptlFlags: 0xD0),
+            url: URL(string: "https://example.test/hevc-mixed.mp4")!,
+            deadline: HLSMonotonicClock.deadline(seconds: 10)
+        )
+        XCTAssertEqual(mixedPTL.video?.scan, .unknown)
+
+        // Unspecified PTL with field_seq_flag=1 and unknown container field order is field-coded interlaced.
+        let fieldSeq = try await inspector.inspect(
+            data: mutated(ptlFlags: 0x10, vuiFieldBits: 0x18),
+            url: URL(string: "https://example.test/hevc-field-seq.mp4")!,
+            deadline: HLSMonotonicClock.deadline(seconds: 10)
+        )
+        XCTAssertEqual(fieldSeq.video?.scan, .interlaced)
+
+        // Container progressive fiel combined with field_seq_flag=1 is contradictory.
+        let containerContradictory = try await inspector.inspect(
+            data: mutated(ptlFlags: 0x10, vuiFieldBits: 0x18, fiel: (0x01, 0x00)),
+            url: URL(string: "https://example.test/hevc-container-contradictory.mp4")!,
+            deadline: HLSMonotonicClock.deadline(seconds: 10)
+        )
+        XCTAssertEqual(containerContradictory.video?.scan, .contradictory)
+        XCTAssertEqual(containerContradictory.video?.parameterSetsValidated, false)
+
+        // Explicit progressive PTL (prog=1, inter=0) with field_seq_flag=1 is contradictory.
+        let contradictory = try await inspector.inspect(
+            data: mutated(ptlFlags: 0x90, vuiFieldBits: 0x18),
+            url: URL(string: "https://example.test/hevc-contradictory.mp4")!,
+            deadline: HLSMonotonicClock.deadline(seconds: 10)
+        )
+        XCTAssertEqual(contradictory.video?.scan, .contradictory)
+        XCTAssertEqual(contradictory.video?.parameterSetsValidated, false)
+    }
+    private func swapEveryAdjacentPATAndPMT(in data: Data) -> Data {
+        var result = data
+        let count = result.count / 188
+        var index = 0
+        while index + 1 < count {
+            let offset = index * 188
+            let pid0 = (Int(result[offset + 1] & 0x1F) << 8) | Int(result[offset + 2])
+            let pid1 = (Int(result[offset + 189] & 0x1F) << 8) | Int(result[offset + 190])
+            if pid0 == 0 && pid1 == 4096 {
+                let pat = result.subdata(in: offset..<(offset + 188))
+                let pmt = result.subdata(in: (offset + 188)..<(offset + 376))
+                result.replaceSubrange(offset..<(offset + 188), with: pmt)
+                result.replaceSubrange((offset + 188)..<(offset + 376), with: pat)
+                index += 2
+            } else {
+                index += 1
+            }
+        }
+        return result
+    }
     private func ordinaryDVBInformationPackets() -> [Data] {
         func crcSection(_ bytes: [UInt8]) -> [UInt8] {
             var crc: UInt32 = 0xFFFF_FFFF
