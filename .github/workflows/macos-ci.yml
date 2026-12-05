@@ -318,14 +318,14 @@ jobs:
             -only-testing:VPlayerTests/AVPlayerItemCoordinatorTests/testNativeTrackSecondCallbackCapacityFailureRollsBackBeforeObservation \
             -only-testing:VPlayerTests/PausedWindowCoverageLeaseTests \
             -only-testing:VPlayerTests/LoopbackHTTPServerTests/testPausedWindowRequiresItsOwnFrozenInitializationCompletion \
-            -only-testing:VPlayerTests/Task9RuntimeCapacityTests/testPipelineNativePayloadRoundTripsEveryErrorCaseAndRebindsBetweenDifferentTypes \
-            -only-testing:VPlayerTests/Task9RuntimeCapacityTests/testPipelineNativeMediaPayloadPreservesAllOptionalAndFloatingPointBits \
-            -only-testing:VPlayerTests/Task9RuntimeCapacityTests/testPipelineAirPlayOutputMetadataFitsAndRoundTripsInExistingFixedSlot \
-            -only-testing:VPlayerTests/Task9RuntimeCapacityTests/testPipelineNativeBackendPayloadPreservesScopeAndReleasesItsChargedOwnerAfterMove \
-            -only-testing:VPlayerTests/Task9RuntimeCapacityTests/testPipelineNativePayloadClearAndDeinitReleaseEachDiagnosticExactlyOnce \
-            -only-testing:VPlayerTests/Task9RuntimeCapacityTests/testPipelinePayloadRingWrapsThirtyOneToZeroWithMixedNativeTypesInFIFOOrder \
-            -only-testing:VPlayerTests/Task9RuntimeCapacityTests/testPipelinePayloadOverflowClearsAllReferencesDuringConcurrentProducers \
-            -only-testing:VPlayerTests/Task9RuntimeCapacityTests/testPipelinePayloadRingReleasesQueuedReferencesAndDeinitializesAfterJoin
+            -only-testing:VPlayerTests/ControlEventRingBufferTests/testPipelineNativePayloadRoundTripsEveryErrorCaseAndRebindsBetweenDifferentTypes \
+            -only-testing:VPlayerTests/ControlEventRingBufferTests/testPipelineNativeMediaPayloadPreservesAllOptionalAndFloatingPointBits \
+            -only-testing:VPlayerTests/ControlEventRingBufferTests/testPipelineAirPlayOutputMetadataFitsAndRoundTripsInExistingFixedSlot \
+            -only-testing:VPlayerTests/ControlEventRingBufferTests/testPipelineNativeBackendPayloadPreservesScopeAndReleasesItsChargedOwnerAfterMove \
+            -only-testing:VPlayerTests/ControlEventRingBufferTests/testPipelineNativePayloadClearAndDeinitReleaseEachDiagnosticExactlyOnce \
+            -only-testing:VPlayerTests/ControlEventRingBufferTests/testPipelinePayloadRingWrapsThirtyOneToZeroWithMixedNativeTypesInFIFOOrder \
+            -only-testing:VPlayerTests/ControlEventRingBufferTests/testPipelinePayloadOverflowClearsAllReferencesDuringConcurrentProducers \
+            -only-testing:VPlayerTests/ControlEventRingBufferTests/testPipelinePayloadRingReleasesQueuedReferencesAndDeinitializesAfterJoin
       - name: Report Address Sanitizer failures
         if: ${{ always() }}
         timeout-minutes: 3
@@ -529,7 +529,7 @@ jobs:
             --only-testing VPlayerTests/NativeHLSAdapterLifecycleTests/testNativeOutputProjectionRejectsRetiredSourceGeneration \
             --only-testing VPlayerTests/NativeHLSAdapterLifecycleTests/testSameBackendRecoveryRequiresFreshPhysicalItemAndRejectsLateOldOwner \
             --only-testing VPlayerTests/NativeHLSAdapterLifecycleTests/testNativeMetadataChangesReachControllerStreamAndPauseInvalidatesSameLifecycle \
-            --only-testing VPlayerTests/Task9RuntimeCapacityTests/testPipelineAirPlayOutputMetadataFitsAndRoundTripsInExistingFixedSlot \
+            --only-testing VPlayerTests/ControlEventRingBufferTests/testPipelineAirPlayOutputMetadataFitsAndRoundTripsInExistingFixedSlot \
             --only-testing VPlayerTests/HLSAVPlayerBackendTests/testProductionHLSMediaInformationReplaysWhilePausedAndRejectsStoppedScope \
             --only-testing VPlayerTests/HLSAVPlayerBackendTests/testProductionHLSChannelReplacementRejectsOldRefreshAndClearThenPublishesAudioOnlyOutput \
             --only-testing VPlayerTests/HLSAVPlayerBackendTests/testProductionHLSRouteHandoffClearsMediaAndRejectsOldCallbacksAfterSampleBuffer \
@@ -577,8 +577,8 @@ jobs:
             --only-testing VPlayerTests/HLSCompatibilityProbeTests/testSourceSPSColorSeparatesKnownUnspecifiedAndExplicitUnsupportedCodes \
             --only-testing VPlayerTests/HLSPlaybackPlanTests/testRec601KeepsNativeOrProxyWithoutEnteringGeneratedColorPipeline \
             --only-testing VPlayerTests/HLSPlaybackPlanTests/testRec601NativeColorDoesNotWidenMixedGamutsOrHDR \
-            --only-testing VPlayerTests/NativeHLSSelectedVideoFormatTests/testRec601SelectedAppearanceUsesCoreVideoAliasesAndKeepsSourceCodes \
-            --only-testing VPlayerTests/NativeHLSSelectedVideoFormatTests/testSourceRec601MetadataCannotEnterSharedGeneratedFormatBuilder \
+            --only-testing VPlayerTests/NativeHLSCapabilitiesTests/testRec601SelectedAppearanceUsesCoreVideoAliasesAndKeepsSourceCodes \
+            --only-testing VPlayerTests/NativeHLSCapabilitiesTests/testSourceRec601MetadataCannotEnterSharedGeneratedFormatBuilder \
             --only-testing VPlayerTests/VideoAccessUnitInspectorTests/testRec601HEVCSourceFactsKeepCodesWhileGeneratedInspectionRejectsThem \
             --only-testing VPlayerTests/VideoAccessUnitInspectorTests/testExplicitUnsupportedVUIColorEnumsCannotUseFrozenFallback \
             --only-testing VPlayerTests/VideoAccessUnitInspectorTests/testHEVCAlternativeTransferSEIRejectsMalformedUnknownAndConflictingValues \
@@ -597,8 +597,8 @@ jobs:
             --only-testing VPlayerTests/HLSPublisherTests/testAudioProgramDateTimePreservesOldEpochCoordinatesAfterWriterReplacement \
             --only-testing VPlayerTests/HLSPublisherTests/testFrozenDeclarationsAndPDTStayStableAcrossSlidingAndNewItemChangesURI \
             --only-testing VPlayerTests/SourceAACPublicationTests/testSourceAACProgramDateTimeUsesAcceptedCallbackCoordinatesInTheAnchorDomain \
-            --only-testing VPlayerTests/AudioRenderPipelineTests/testTask22FCAllocationAdmissionReservesBeforeNativeCopiesAndReleasesAtFreePoints \
-            --only-testing VPlayerTests/AudioRenderPipelineTests/testTask22FCNativeAllocationFailureAndFailedPushCannotMasqueradeAsEOFTail \
+            --only-testing VPlayerTests/FFmpegPCMAudioDecoderTests/testNativeCAllocationAdmissionReservesBeforeCopiesAndReleasesAtFreePoints \
+            --only-testing VPlayerTests/FFmpegPCMAudioDecoderTests/testNativeCAllocationFailureAndFailedPushCannotMasqueradeAsEOFTail \
             --only-testing VPlayerTests/HLSTimelineTests \
             -- -parallel-testing-enabled NO -collect-test-diagnostics never -test-timeouts-enabled YES \
             -default-test-execution-time-allowance 120 \

@@ -61,6 +61,12 @@ final class PlaybackControlProgressSignal: @unchecked Sendable {
             return .parked
         }
     }
+
+    #if DEBUG
+    var debugWaiterKey: Key? {
+        lock.withLock { waiter?.key }
+    }
+    #endif
 }
 
 /// 只保存八个固定具名timer槽；票据是否仍有权由第三Cell receiver内的唯一Authority裁决。

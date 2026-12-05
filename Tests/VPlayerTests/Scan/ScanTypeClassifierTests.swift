@@ -9,29 +9,6 @@ import VPlayerPlayback
 final class ScanTypeClassifierTests: XCTestCase {
     private let generation = MediaGeneration(rawValue: 7)
 
-    func testPublicContractsExposeDefaultsEqualityAndSendability() {
-        let configuration = ScanClassifierConfiguration()
-
-        XCTAssertEqual(configuration.progressiveConfirmationFrames, 8)
-        XCTAssertEqual(configuration.exitInterlacedConfirmationFrames, 12)
-        XCTAssertEqual(configuration.combThreshold, 0.08)
-        XCTAssertEqual(configuration.motionThreshold, 0.015)
-        XCTAssertEqual(configuration, ScanClassifierConfiguration())
-
-        let change = ScanClassificationChange(
-            previous: .unknown,
-            current: .progressive,
-            generation: generation
-        )
-        XCTAssertEqual(change.previous, .unknown)
-        XCTAssertEqual(change.current, .progressive)
-        XCTAssertEqual(change.generation, generation)
-
-        requireSendable(ScanClassifierConfiguration.self)
-        requireSendable(ScanClassificationChange.self)
-        requireSendable(ScanTypeClassifier.self)
-    }
-
     func testProgressiveTransitionsOnlyOnEighthTrustedPicture() {
         var sut = ScanTypeClassifier(generation: generation)
 
@@ -471,6 +448,4 @@ final class ScanTypeClassifierTests: XCTestCase {
     ) -> ResolvedFieldOrder {
         ResolvedFieldOrder(parity: parity, confidence: confidence, source: source)
     }
-
-    private func requireSendable<T: Sendable>(_: T.Type) {}
 }

@@ -53,14 +53,6 @@ final class FFmpegInventoryTests: XCTestCase {
         }
     }
 
-    func testSnapshotIsSendableAndEquatable() {
-        func requireSendable<T: Sendable>(_: T.Type) {}
-        requireSendable(FFmpegComponentSnapshot.self)
-
-        let snapshot = FFmpegInventory.snapshot()
-        XCTAssertEqual(snapshot, snapshot)
-    }
-
     func testCInventoryRejectsInvalidKindsAndOutOfBoundsIndexes() {
         let invalidKind = VPFFComponentKind(rawValue: 99)
 

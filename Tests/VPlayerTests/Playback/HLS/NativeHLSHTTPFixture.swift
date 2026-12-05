@@ -23,12 +23,28 @@ final class NativeHLSHTTPFixture: @unchecked Sendable {
         var chunkBytes = 32 * 1_024
         var chunkDelay: TimeInterval = 0
         var pauseAfterBodyBytes: Int?
+        var allowsLargeFileBacking = false
         var length: Int { data.count * repetitions }
         var isValid: Bool {
-            !data.isEmpty && data.count <= 8 * 1_024 * 1_024 && (1...64).contains(repetitions) &&
+            let sizeOK = allowsLargeFileBacking ? !data.isEmpty : (!data.isEmpty && data.count <= 8 * 1_024 * 1_024)
+            return sizeOK && (1...64).contains(repetitions) &&
                 (disconnectAfterBodyBytes.map { (0...length).contains($0) } ?? true) &&
-                rangeErrorBody.count <= 64 * 1_024 && (1...32 * 1_024).contains(chunkBytes) && (0...1).contains(chunkDelay) &&
+                rangeErrorBody.count <= 64 * 1_024 && (1...256 * 1_024).contains(chunkBytes) && (0...1).contains(chunkDelay) &&
                 (pauseAfterBodyBytes.map { (1..<length).contains($0) } ?? true)
+        }
+
+        static func file(
+            _ fileURL: URL,
+            contentType: String = "video/mp2t",
+            chunkBytes: Int = 64 * 1_024
+        ) throws -> Resource {
+            let mapped = try Data(contentsOf: fileURL, options: .mappedIfSafe)
+            return Resource(
+                data: mapped,
+                contentType: contentType,
+                chunkBytes: chunkBytes,
+                allowsLargeFileBacking: true
+            )
         }
     }
     private let listener: NWListener
@@ -87,6 +103,19 @@ final class NativeHLSHTTPFixture: @unchecked Sendable {
         }
         listener.newConnectionHandler = { [weak self] in self?.accept($0) }
     }
+    convenience init(
+        fileURL: URL,
+        path: String = "/fixture.ts",
+        contentType: String = "video/mp2t",
+        credential: String? = nil
+    ) throws {
+        let normalizedPath = path.hasPrefix("/") ? path : "/\(path)"
+        try self.init(
+            resources: [normalizedPath: .file(fileURL, contentType: contentType)],
+            credential: credential
+        )
+    }
+
     func url(_ path: String) -> URL { URL(string: path, relativeTo: baseURL)!.absoluteURL }
     func replace(_ path: String, resource: Resource) {
         precondition(resource.isValid)

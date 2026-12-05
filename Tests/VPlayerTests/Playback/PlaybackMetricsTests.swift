@@ -92,30 +92,88 @@ final class PlaybackMetricsTests: XCTestCase {
         XCTAssertGreaterThan(milliseconds, 0)
     }
 
-    func testMetricsEncodingUsesExplicitAllowlistWithoutReflection() throws {
-        let repository = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-        let source = try String(
-            contentsOf: repository.appendingPathComponent(
-                "Sources/VPlayerPlayback/Diagnostics/PlaybackMetrics.swift"
-            ),
-            encoding: .utf8
+    func testMetricsEncodingEmitsExactAllowlistedKeysAndRoundTripsWithoutSensitiveLeakage() throws {
+        let metrics = PlaybackMetrics(
+            channelID: "https://secret-user:secret-pass@internal.example/live.m3u8?token=SECRET",
+            now: { 12.5 },
+            residentMemoryProvider: { 42 * 1_048_576 }
         )
-        let encodeStart = try XCTUnwrap(source.range(of: "func encode(to encoder:"))
-        let encodeEnd = try XCTUnwrap(
-            source.range(
-                of: "internal func uncheckedReplacingAudioContinuityDropCountsByReason",
-                range: encodeStart.lowerBound..<source.endIndex
+        metrics.recordDecoderSession(summary: "vt-hardware")
+        metrics.updateReadinessDiagnostics(
+            audioRoute: .systemCompressed,
+            audioReady: true,
+            readinessOpen: true,
+            retainedAudioCount: 4,
+            retainedVideoCount: 2,
+            audioFirstPTS: CMTime(value: 1, timescale: 1),
+            audioDuration: CMTime(value: 2, timescale: 1),
+            videoFirstPTS: CMTime(value: 1, timescale: 1),
+            clockTime: CMTime(value: 15, timescale: 10),
+            audioDiagnostics: makeAudioDiagnostics(
+                lastAcceptedPTSSeconds: 2.0,
+                lastRendererProgressAgeSeconds: 0.25
             )
         )
-        let encodingSource = source[encodeStart.lowerBound..<encodeEnd.lowerBound]
 
-        XCTAssertFalse(encodingSource.contains("Mirror("))
-        XCTAssertTrue(encodingSource.contains("container.encode(scanType"))
-        XCTAssertTrue(encodingSource.contains("container.encodeIfPresent(decoderSessionSummary"))
+        let snapshot = metrics.snapshot(window: .seconds(60))
+        let data = try JSONEncoder().encode(snapshot)
+        let rawObject = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: data) as? [String: Any]
+        )
+        let expectedAllowedKeys: Set<String> = [
+            "scanType", "activeRoute", "decoderCallbacksPerSecond", "yadifKernelDispatchCount",
+            "staleGenerationDropCount", "droppedVideoFrames", "videoDropCountsBySource",
+            "lastVideoDecodeFailure", "maximumYADIFInFlightCount", "maximumYADIFInputDepth",
+            "gpuDurationP95Milliseconds", "yadifCPUEncodeP95Milliseconds", "residentMemoryBytes",
+            "elapsedSeconds", "windowDurationSeconds", "audioRoute", "audioReady",
+            "readinessOpen", "retainedAudioCount", "retainedVideoCount",
+            "audioContinuityDropCountsByReason", "audioShortGapCount", "audioLargeGapCount",
+            "audioContinuityIslandSwitchCount", "audioFirstPTSSeconds", "audioDurationSeconds",
+            "videoFirstPTSSeconds", "videoLatestPTSSeconds", "audioRelativeVideoPruneCount",
+            "readinessCycleID", "readinessCloseReasonCounts", "displayResumeCount",
+            "videoRendererMetricsSampleCount", "videoRendererMetricsEpochCount",
+            "videoRendererTotalFrameCount", "videoRendererDroppedFrameCount",
+            "videoRendererCorruptedFrameCount", "videoRendererOptimizedFrameCount",
+            "videoRendererAccumulatedFrameDelayMilliseconds", "clockTimeSeconds",
+            "videoResyncCount", "audioRecoveryCount", "audioAutomaticFlushTriggerCount",
+            "audioOutputConfigurationTriggerCount", "audioRouteChangeTriggerCount",
+            "audioRecoveryTransactionCount", "audioSuppressedCorrelatedTriggerCount",
+            "audioCompressedRendererRetryCount", "audioPCMFallbackCount",
+            "audioLastFallbackReason", "audioStartupWaitingSeconds", "audioRendererReady",
+            "audioRendererSufficient", "audioActiveCodec", "audioFormatFingerprint",
+            "audioOutputCategory", "audioRouteRevision", "audioMediaGeneration",
+            "audioLastCompressedRendererFailure", "audioAcceptedCompressedMediaDurationSeconds",
+            "audioPendingSampleCount", "audioRendererRequestArmed",
+            "audioRendererBackpressureCount", "audioRendererRequestRearmCount",
+            "audioAutomaticFlushNoProgressCount", "audioLastAcceptedPTSSeconds",
+            "audioLastRendererProgressAgeSeconds", "demuxQueueFullWaitSeconds",
+            "demuxAdmitWaitSeconds", "playbackExecutorBusySeconds", "demuxPacketCount",
+            "videoAccessUnitCount", "audioSampleCount", "videoDecodeSubmissionCount",
+            "maximumVideoDecodeSubmissionMilliseconds", "totalVideoDecodeSubmissionMilliseconds",
+            "maximumOutstandingDecoderOutputs", "maximumDecodeSubmissionDepth",
+            "maximumFramesBeingDecoded", "decoderSessionSummary",
+            "decodeCallbackLatencyP95Milliseconds", "videoDecodeSubmissionP95Milliseconds",
+        ]
+
+        let encodedKeys = Set(rawObject.keys)
+        XCTAssertTrue(
+            encodedKeys.isSubset(of: expectedAllowedKeys),
+            "Unexpected unallowlisted keys encoded: \(encodedKeys.subtracting(expectedAllowedKeys).sorted())"
+        )
+        XCTAssertTrue(encodedKeys.contains("scanType"))
+        XCTAssertTrue(encodedKeys.contains("decoderSessionSummary"))
+        XCTAssertFalse(encodedKeys.contains("channelID"))
+
+        let json = try XCTUnwrap(String(data: data, encoding: .utf8))
+        XCTAssertFalse(json.contains("secret-user"))
+        XCTAssertFalse(json.contains("SECRET"))
+        XCTAssertFalse(json.contains("internal.example"))
+
+        let decoded = try JSONDecoder().decode(PlaybackMetricsSnapshot.self, from: data)
+        XCTAssertEqual(decoded.decoderSessionSummary, "vt-hardware")
+        XCTAssertEqual(decoded.residentMemoryBytes, 42 * 1_048_576)
+        XCTAssertEqual(decoded.audioLastAcceptedPTSSeconds, 2.0)
+        XCTAssertEqual(decoded.audioLastRendererProgressAgeSeconds, 0.25)
     }
 
     func testPublicAudioDiagnosticsNormalizeInvalidPTSAndProgressAge() {
@@ -765,6 +823,101 @@ final class PlaybackMetricsTests: XCTestCase {
         XCTAssertEqual(correlation.value.count, 12)
         XCTAssertFalse(correlation.value.contains("12345678901234567890"))
         XCTAssertTrue(correlation.value.allSatisfy { $0.isHexDigit && !$0.isUppercase })
+    }
+
+    func testBackendMetricsAreTypedAndDoNotSynthesizeFakeSampleBufferCounters() throws {
+        let hlsMetrics = HLSBackendMetrics(
+            accessUnitCount: 150,
+            decodedVideoCount: 150,
+            yadifDispatchCount: 0,
+            encodedSegmentCount: 10,
+            publishedSegmentCount: 9,
+            encoderCodec: "h264",
+            encoderProfile: "high",
+            videoDimensions: "1920x1080",
+            bitDepth: 8,
+            colorTransfer: "sdr",
+            isHardwareAccelerated: true,
+            pendingFrameCount: 2,
+            writerStatus: "active",
+            segmentDurationSeconds: 2.0,
+            playlistWindowSegmentCount: 7,
+            storeBytes: 15 * 1_048_576,
+            discontinuityCount: 0,
+            httpRequestCount: 42,
+            rangeRequestCount: 38,
+            httpCancelCount: 0,
+            httpExpiredCount: 1,
+            httpRejectedCount: 0,
+            httpErrorCount: 0,
+            avPlayerCurrentTimeSeconds: 18.0,
+            avPlayerTimeControlStatus: "playing",
+            avPlayerReasonForWaiting: nil,
+            accessLogStallCount: 0,
+            avPlayerDroppedFrameCount: 0,
+            selectedAudioRendition: "aac-stereo",
+            audioChannelCount: 2,
+            audioSelectionMethod: "score"
+        )
+
+        let backendSnapshot = BackendPlaybackMetrics(
+            state: "playing",
+            backendKind: "airPlayHLS",
+            trackMode: "audioVideo",
+            sessionGeneration: 1,
+            backendGeneration: 1,
+            routeCategory: "airPlayVideo",
+            isAirPlay: true,
+            mediaTimeSeconds: 18.0,
+            physFootprintBytes: 45 * 1_048_576,
+            osProcAvailableMemoryBytes: 500 * 1_048_576,
+            sampleBufferMetrics: nil,
+            hlsMetrics: hlsMetrics
+        )
+
+        XCTAssertEqual(backendSnapshot.backendKind, "airPlayHLS")
+        XCTAssertNil(
+            backendSnapshot.sampleBufferMetrics,
+            "HLS backend must NOT synthesize fake SampleBuffer metrics"
+        )
+        XCTAssertNotNil(backendSnapshot.hlsMetrics)
+        XCTAssertEqual(backendSnapshot.hlsMetrics?.encodedSegmentCount, 10)
+
+        let data = try JSONEncoder().encode(backendSnapshot)
+        let decoded = try JSONDecoder().decode(BackendPlaybackMetrics.self, from: data)
+
+        XCTAssertEqual(decoded, backendSnapshot)
+        XCTAssertNil(decoded.sampleBufferMetrics)
+        XCTAssertEqual(decoded.hlsMetrics?.accessUnitCount, 150)
+    }
+
+    func testDiagnosticsRedactURLsAndTokensAndDeviceNames() {
+        let sensitiveURL =
+            "https://user:password@stream.internal.net:8080/live/master.m3u8?token=SECRET_TOKEN_XYZ&auth=ABC"
+        let sensitiveDevice = "Living Room Apple TV 4K (2nd Gen)"
+
+        let sanitizedError = BackendDiagnosticsSanitizer.sanitize(
+            errorMessage: "Failed to connect to \(sensitiveURL) on device \(sensitiveDevice)"
+        )
+
+        XCTAssertFalse(sanitizedError.contains("stream.internal.net"))
+        XCTAssertFalse(sanitizedError.contains("SECRET_TOKEN_XYZ"))
+        XCTAssertFalse(sanitizedError.contains("Living Room Apple TV"))
+        XCTAssertTrue(sanitizedError.contains("<redacted-url>"))
+        XCTAssertTrue(sanitizedError.contains("<redacted-device>"))
+
+        let fileURLString = "Local path file:///Users/john_doe/Movies/secret.mp4 failed to decode"
+        let sanitizedFileError = BackendDiagnosticsSanitizer.sanitize(errorMessage: fileURLString)
+        XCTAssertFalse(sanitizedFileError.contains("john_doe"))
+        XCTAssertTrue(sanitizedFileError.contains("<redacted-url>"))
+
+        let mappedCode = BackendDiagnosticsSanitizer.whitelistedDiagnosticCode(
+            fromRawError: sensitiveURL,
+            domain: .hlsResource
+        )
+        XCTAssertEqual(mappedCode, "hls.resource.error")
+        XCTAssertFalse(mappedCode.contains("http"))
+        XCTAssertFalse(mappedCode.contains("SECRET_TOKEN"))
     }
 
     private func makeAudioDiagnostics(

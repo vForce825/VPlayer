@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // SPDX-FileComment: Apple App Store distribution is additionally permitted by LICENSE.APPSTORE-EXCEPTION.
 
+import Foundation
 import XCTest
 @testable import VPlayerCore
 
@@ -71,6 +72,62 @@ final class M3UParserTests: XCTestCase {
         )) { XCTAssertEqual($0 as? M3UParserError, .missingHeader) }
     }
 
+    func testEmptyAndWhitespaceOnlyDocumentsThrowMissingHeader() {
+        for payload in [Data(), Data("   \n\t\r\n  ".utf8)] {
+            XCTAssertThrowsError(try M3UParser().parse(
+                data: payload, sourceURL: sourceURL, profileID: profileID
+            )) {
+                XCTAssertEqual($0 as? M3UParserError, .missingHeader)
+            }
+        }
+    }
+
+    func testHeaderAttributesSuchAsXTVGURLAreToleratedWithoutFailingParse() throws {
+        let playlist = """
+            #EXTM3U x-tvg-url="https://epg.example.test/guide.xml" url-tvg="https://backup.example.test/guide.xml" tvg-shift="0"
+            #EXTINF:-1 tvg-id="cctv1" tvg-name="" tvg-logo="" group-title="",CCTV-1
+            https://example.test/cctv1.m3u8
+            """
+
+        let channels = try M3UParser().parse(
+            data: Data(playlist.utf8),
+            sourceURL: sourceURL,
+            profileID: profileID
+        )
+
+        XCTAssertEqual(channels.count, 1)
+        XCTAssertEqual(channels[0].displayName, "CCTV-1")
+        XCTAssertEqual(channels[0].tvgID, "cctv1")
+        XCTAssertNil(channels[0].tvgName)
+        XCTAssertNil(channels[0].logoURL)
+        XCTAssertNil(channels[0].groupTitle)
+    }
+
+    func testDuplicateURLDeduplicationPreservesOrderAndAllowsDuplicateDisplayNamesOnDistinctURLs() throws {
+        let playlist = """
+            #EXTM3U
+            #EXTINF:-1,CCTV-1
+            HTTPS://Example.Test:443/live/1#primary
+            #EXTINF:-1,CCTV-1 Duplicate Default Port
+            https://example.test/live/1
+            #EXTINF:-1,CCTV-1
+            https://example.test/live/backup-1
+            """
+
+        let channels = try M3UParser().parse(
+            data: Data(playlist.utf8),
+            sourceURL: sourceURL,
+            profileID: profileID
+        )
+
+        XCTAssertEqual(channels.map(\.displayName), ["CCTV-1", "CCTV-1"])
+        XCTAssertEqual(channels.map(\.streamURL.absoluteString), [
+            "HTTPS://Example.Test:443/live/1#primary",
+            "https://example.test/live/backup-1",
+        ])
+        XCTAssertEqual(channels.map(\.order), [0, 1])
+    }
+
     func testWhitespaceQuotedCommaAndMalformedMetadata() throws {
         let playlist = """
 
@@ -79,17 +136,20 @@ final class M3UParserTests: XCTestCase {
               https://example.test/one
             #EXTINF:-1 malformed-token,
             https://example.test/two
+            #EXTINF:-1
+            https://example.test/three
             """
 
         let channels = try M3UParser().parse(
             data: Data(playlist.utf8), sourceURL: sourceURL, profileID: profileID
         )
 
-        XCTAssertEqual(channels.map(\.displayName), ["Channel, One", "Unnamed channel"])
+        XCTAssertEqual(channels.map(\.displayName), ["Channel, One", "Unnamed channel", "Unnamed channel"])
         XCTAssertEqual(channels[0].tvgID, "quoted id")
         XCTAssertEqual(channels[0].groupTitle, "News, Local")
         XCTAssertEqual(channels[0].attributes["catchup-source"], "http://catchup.test")
         XCTAssertTrue(channels[1].attributes.isEmpty)
+        XCTAssertTrue(channels[2].attributes.isEmpty)
     }
 
     func testHeaderWithoutValidEntriesThrowsNoChannels() {

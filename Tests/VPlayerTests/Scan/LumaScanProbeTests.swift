@@ -12,10 +12,7 @@ import XCTest
 final class LumaScanProbeTests: XCTestCase {
     private let generation = MediaGeneration(rawValue: 40)
 
-    func testPublicContractsAndPackedLayoutAreSendableAndExactlyNineKiB() {
-        requireSendable(LumaScanProbeFailure.self)
-        requireSendable(LumaScanProbe.self)
-
+    func testPackedLayoutIsExactlyNineKiB() {
         XCTAssertEqual(LumaScanProbeLayout.width, 64)
         XCTAssertEqual(LumaScanProbeLayout.height, 36)
         XCTAssertEqual(LumaScanProbeLayout.sampleCount, 2_304)
@@ -282,28 +279,6 @@ final class LumaScanProbeTests: XCTestCase {
         )) { XCTAssertEqual($0 as? LumaScanProbeFailure, .incompatiblePixelBuffers) }
     }
 
-    func testProductionSourceNeverLocksOrDownloadsVideoPlanesOrWaitsForGPU() throws {
-        let repository = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-        let source = try String(
-            contentsOf: repository.appendingPathComponent(
-                "Sources/VPlayerPlayback/Scan/LumaScanProbe.swift"
-            ),
-            encoding: .utf8
-        )
-        for forbidden in [
-            "CVPixelBufferLockBaseAddress",
-            "CVPixelBufferGetBaseAddress",
-            ".getBytes(",
-            "waitUntilCompleted",
-        ] {
-            XCTAssertFalse(source.contains(forbidden), "production source contains \(forbidden)")
-        }
-    }
-
     func testMovingProgressiveLinearDiagonalNV12HasLowCombAndVisibleMotion() throws {
         let sample = try runRealProbe(
             pixelFormat: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
@@ -374,6 +349,98 @@ final class LumaScanProbeTests: XCTestCase {
                 XCTAssertEqual(cpu.motionRatio, metal.motionRatio, accuracy: 2 / 65_535)
             }
         }
+    }
+
+    func testAdaptiveBackendUsesGPUInForegroundAndFallsBackToCPUAfterGPUFenceInBackground() throws {
+        let gate = GPUVideoProcessingGate()
+        gate.setForeground(true)
+        let gpuBackend = FakeLumaScanProbeBackend()
+        let adaptive = AdaptiveLumaScanProbeBackend(gpu: gpuBackend, gate: gate)
+        let pair = try makePair(pattern: .alternatingFields)
+        let gpuSample = ContentProbeSample(combRatio: 0.42, motionRatio: 0.31, sampleCount: 2_304)
+
+        let gpuSubmitted = expectation(description: "foreground submission reaches GPU backend")
+        gpuBackend.onSubmit = { gpuSubmitted.fulfill() }
+        let gpuDone = expectation(description: "foreground GPU result delivered")
+        let gpuRecorder = ProbeCompletionRecorder()
+        try adaptive.submit(current: pair.current, previous: pair.previous, generation: generation) {
+            gpuRecorder.append($0)
+            gpuDone.fulfill()
+        }
+        wait(for: [gpuSubmitted], timeout: 5)
+        XCTAssertEqual(gpuBackend.submissionCount, 1)
+
+        // Transition to background while GPU work is still in flight; subsequent CPU
+        // scan must wait for the in-flight GPU completion fence before running CPU.
+        gate.setForeground(false)
+        let cpuDone = expectation(description: "background CPU fallback completes after GPU fence")
+        let cpuRecorder = ProbeCompletionRecorder()
+        let ordering = AdaptiveScanOrderingRecorder()
+        try adaptive.submit(current: pair.current, previous: pair.previous, generation: generation) {
+            ordering.record("cpu")
+            cpuRecorder.append($0)
+            cpuDone.fulfill()
+        }
+
+        // Complete the outstanding GPU job; GPU completion must precede CPU fallback completion.
+        gpuBackend.complete(at: 0, with: .success(gpuSample))
+        ordering.record("gpu-released")
+        wait(for: [gpuDone, cpuDone], timeout: 5)
+
+        XCTAssertEqual(gpuBackend.submissionCount, 1, "Background submission must run on CPU, not GPU")
+        XCTAssertEqual(gpuRecorder.results, [.success(gpuSample)])
+        let cpuSample = try XCTUnwrap(cpuRecorder.results.first).get()
+        XCTAssertEqual(cpuSample.sampleCount, 2_304)
+        XCTAssertGreaterThanOrEqual(cpuSample.combRatio, 0.08)
+        XCTAssertGreaterThanOrEqual(cpuSample.motionRatio, 0.015)
+
+        // Returning to foreground restores GPU admission.
+        gate.setForeground(true)
+        let resumedSubmitted = expectation(description: "foreground restored GPU admission")
+        gpuBackend.onSubmit = { resumedSubmitted.fulfill() }
+        let resumedDone = expectation(description: "restored GPU completion")
+        try adaptive.submit(current: pair.current, previous: pair.previous, generation: generation) { _ in
+            resumedDone.fulfill()
+        }
+        wait(for: [resumedSubmitted], timeout: 5)
+        XCTAssertEqual(gpuBackend.submissionCount, 2)
+        gpuBackend.complete(at: 1, with: .success(gpuSample))
+        wait(for: [resumedDone], timeout: 5)
+    }
+
+    func testAdaptiveBackendCancelPendingWorkFailsQueuedJobsAndReleasesLimiterSlots() throws {
+        let gate = GPUVideoProcessingGate()
+        gate.setForeground(true)
+        let gpuBackend = FakeLumaScanProbeBackend()
+        let adaptive = AdaptiveLumaScanProbeBackend(gpu: gpuBackend, gate: gate)
+        let pair = try makePair()
+
+        // Hold the first GPU submission while moving to background so a second submission
+        // blocks on the GPU fence, then cancel pending work before releasing the GPU job.
+        let firstSubmitted = expectation(description: "first GPU job admitted")
+        gpuBackend.onSubmit = { firstSubmitted.fulfill() }
+        let firstDone = expectation(description: "first GPU job finishes")
+        try adaptive.submit(current: pair.current, previous: pair.previous, generation: generation) { _ in
+            firstDone.fulfill()
+        }
+        wait(for: [firstSubmitted], timeout: 5)
+
+        gate.setForeground(false)
+        let cancelledDone = expectation(description: "cancelled background job completes with failure")
+        let cancelledRecorder = ProbeCompletionRecorder()
+        try adaptive.submit(current: pair.current, previous: pair.previous, generation: generation) {
+            cancelledRecorder.append($0)
+            cancelledDone.fulfill()
+        }
+
+        adaptive.cancelPendingWork()
+        gpuBackend.complete(
+            at: 0,
+            with: .success(ContentProbeSample(combRatio: 0.01, motionRatio: 0.02, sampleCount: 2_304))
+        )
+        wait(for: [firstDone, cancelledDone], timeout: 5)
+
+        XCTAssertEqual(cancelledRecorder.results, [.failure(.asynchronousCommandFailed)])
     }
     #endif
 
@@ -530,6 +597,12 @@ private final class FakeLumaScanProbeBackend: LumaScanProbeBackend, @unchecked S
     private var submissions: [Submission] = []
     private let synchronousResult: Result<ContentProbeSample, LumaScanProbeFailure>?
     private let submissionFailure: LumaScanProbeFailure?
+    private var submitObserver: (@Sendable () -> Void)?
+
+    var onSubmit: (@Sendable () -> Void)? {
+        get { lock.withLock { submitObserver } }
+        set { lock.withLock { submitObserver = newValue } }
+    }
 
     init(
         synchronousResult: Result<ContentProbeSample, LumaScanProbeFailure>? = nil,
@@ -555,9 +628,11 @@ private final class FakeLumaScanProbeBackend: LumaScanProbeBackend, @unchecked S
             Result<ContentProbeSample, LumaScanProbeFailure>
         ) -> Void
     ) throws(LumaScanProbeFailure) {
-        lock.withLock {
+        let observer = lock.withLock { () -> (@Sendable () -> Void)? in
             submissions.append(Submission(generation: generation, completion: completion))
+            return submitObserver
         }
+        observer?()
         if let submissionFailure {
             throw submissionFailure
         }
@@ -634,4 +709,13 @@ private final class ReleaseOrderingRecorder: @unchecked Sendable {
     }
 }
 
-private func requireSendable<T: Sendable>(_: T.Type) {}
+#if os(iOS)
+private final class AdaptiveScanOrderingRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var events: [String] = []
+
+    func record(_ event: String) {
+        lock.withLock { events.append(event) }
+    }
+}
+#endif

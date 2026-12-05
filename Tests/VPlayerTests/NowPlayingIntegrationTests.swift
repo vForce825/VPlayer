@@ -7,7 +7,9 @@ import NowPlaying
 import XCTest
 @testable import VPlayerCore
 import VPlayerPlayback
+#if !VPLAYER_MACOS_HEADLESS_TESTS
 @testable import VPlayer
+#endif
 
 @MainActor
 final class NowPlayingIntegrationTests: XCTestCase {

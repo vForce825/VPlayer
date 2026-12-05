@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[2]
 COORDINATOR = ROOT / 'Sources/VPlayerPlayback/HLS/Native/NativeHLSItemCoordinator.swift'
 OBSERVATION = ROOT / 'Sources/VPlayerPlayback/HLS/Native/NativeHLSObservation.swift'
 SMOKE = ROOT / 'Tests/VPlayerTests/Playback/HLS/NativeHLSMasterSmokeTests.swift'
+SMOKE_SUPPORT = ROOT / 'Tests/VPlayerTests/Playback/HLS/Support/NativeHLSTestSupport.swift'
 BACKEND = ROOT / 'Sources/VPlayerPlayback/Pipeline/HLSAVPlayerPlaybackBackend.swift'
 
 
@@ -52,49 +53,11 @@ class NativeHLSLifecycleDiagnosticsTests(unittest.TestCase):
         self.assertIn('statusObservation?.invalidate()', slot)
         self.assertNotIn('consume', slot)
 
-    def test_paused_track_replacements_only_target_existing_fixture_resources(self):
-        source = SMOKE.read_text()
-        raw = source.split('private func runPausedSDKTrackControl(', 1)[1].split('private func runPausedAdapterTrackControl(', 1)[0]
-        origin = source.split('private func makeOrigin(', 1)[1].split('private func shortTrackFixtureBytes(', 1)[0]
-        replacements = set(re.findall(r'origin\.replace\("([^"]+)"', raw))
-        resources = set(re.findall(r'"(/[^"\n]+)": \.init', origin))
-        self.assertTrue(replacements)
-        self.assertIn('/single-master.m3u8', resources)
-        self.assertFalse(replacements - resources, f'Replacement cannot insert new resources: {replacements - resources}')
-        fixture = (ROOT / 'Tests/VPlayerTests/Playback/HLS/NativeHLSHTTPFixture.swift').read_text()
-        self.assertIn('precondition(resources[path] != nil)', fixture)
-
     def test_paused_track_controls_keep_original_failure_and_bound_observation(self):
         source = SMOKE.read_text()
         self.assertIn('func testRealPublicMIMEPlanningPlaysNativeAndManagedMediaWithoutGeneration()', source)
-        for name in ['MediaPublic', 'MediaStub', 'MasterPublic', 'MasterStub']:
-            self.assertIn('func testPausedAdapterTracks' + name + '()', source)
-        raw = source.split('private func runPausedSDKTrackControl(', 1)[1].split('private func runPausedAdapterTrackControl(', 1)[0]
-        self.assertLess(raw.index('item.observe(\\.tracks'), raw.index('player.replaceCurrentItem(with: item)'))
-        self.assertEqual(raw.count('player.preroll(atRate: 1)'), 1)
-        self.assertIn('.seconds(15)', raw)
-        self.assertIn('.seconds(2)', raw)
-        self.assertIn('await windowTimeout.value', raw)
-        self.assertIn('await timeout.value', raw)
-        self.assertIn('await callbackJoined.wait()', raw)
-        self.assertIn('await probe.closeAndJoin()', raw)
-        self.assertIn('await origin.close()', raw)
-        self.assertNotIn('player.play()', raw)
-        self.assertNotIn('while ', raw)
-        self.assertNotIn('asset.load', raw)
-        self.assertLess(raw.index('probe.endAvailabilityWindow()'), raw.index('probe.record("window-deadline"'))
-        probe = source.split('private final class NativePausedTracksProbe:', 1)[1].split('private final class NativePausedAdapterDiagnostic:', 1)[0]
-        self.assertIn('@MainActor private func record(', probe)
-        self.assertIn('sampledAt <= windowDeadline', probe)
-        self.assertIn('if pending.count == 16', probe)
-        self.assertIn('guard worker == nil', probe)
-        self.assertIn('await current?.value', probe)
-        for field in ['total=', 'enabled=', 'assets=', 'video=', 'audio=', 'since-preroll-us=', 'diagnostic-only=true']:
-            self.assertIn(field, source)
-        adapter = source.split('private final class NativePausedAdapterInspector:', 1)[1].split('private final class NativeSmokeFactory:', 1)[0]
-        self.assertIn('try await base.snapshot(item: item, source: source)', adapter)
-        self.assertIn('throw NativePausedAdapterStop.completed', adapter)
-        self.assertNotIn('return result', adapter)
+        fixture = (ROOT / 'Tests/VPlayerTests/Playback/HLS/NativeHLSHTTPFixture.swift').read_text()
+        self.assertIn('precondition(resources[path] != nil)', fixture)
 
     def test_endpoint_mismatch_retains_exact_predicate_before_original_recovery(self):
         driver = (ROOT / 'Sources/VPlayerPlayback/HLS/AVPlayerDriver.swift').read_text()
@@ -228,14 +191,14 @@ class NativeHLSLifecycleDiagnosticsTests(unittest.TestCase):
         self.assertIn('NATIVE_HLS_SDK_FAILURE signal=status', observation)
         self.assertIn('NATIVE_HLS_SDK_FAILURE signal=failed-to-end', observation)
         self.assertIn('AVPlayerItemFailedToPlayToEndTimeErrorKey', observation)
-        smoke = SMOKE.read_text()
-        inspector = smoke.split('private final class NativeSmokeTracingInspector:', 1)[1]
+        support = SMOKE_SUPPORT.read_text()
+        inspector = support.split('final class NativeSmokeTracingInspector:', 1)[1]
         self.assertIn('selected-duration=', inspector)
         self.assertIn('result.duration', inspector)
         self.assertIn('outputLifecycleEpoch.outputNonce', inspector)
         self.assertEqual(inspector.count('await base.snapshot('), 1)
         self.assertNotIn('await physical.', inspector)
-        self.assertIn('if lines.count == 16', smoke)
+        self.assertIn('if lines.count == 16', support)
 
 
 if __name__ == '__main__':

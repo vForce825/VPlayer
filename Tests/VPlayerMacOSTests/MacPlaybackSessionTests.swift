@@ -84,6 +84,162 @@ final class MacPlaybackSessionTests: XCTestCase {
         #endif
     }
 
+    func testRefreshSerializesPlaylistThenEPGPreventsReentryAndSkipsEPGWhenProfileDeleted() async throws {
+        let now = Date(timeIntervalSince1970: 2_000_000_000)
+        let profile = SourceProfile(
+            id: UUID(), name: "桌面测试源",
+            m3uURL: URL(string: "https://example.invalid/list.m3u")!,
+            epgURL: URL(string: "https://example.invalid/epg.xml")!,
+            m3uRefreshInterval: .manual, epgRefreshInterval: .manual,
+            m3uStatus: ResourceRefreshStatus(), epgStatus: ResourceRefreshStatus(),
+            createdAt: now, updatedAt: now
+        )
+        let repository = RepositorySpy(profiles: [profile], activeProfileID: profile.id)
+        let recorder = MacRefreshGateRecorder()
+        let dependencies = AppDependencies(
+            libraryStartup: LibraryStartup {},
+            foregroundRefreshDriver: ForegroundRefreshDriver(
+                loadProfiles: { [] }, refresh: { _, _, _ in [] }, reportStatus: { _ in }
+            ),
+            backgroundRefreshRegistrar: BackgroundRefreshRegistrar(
+                scheduler: MacBackgroundSchedulerStub(),
+                loadProfiles: { [] }, refresh: { _, _, _ in [] }, reportStatus: { _ in }
+            ),
+            repository: repository,
+            refresh: { profileID, resources, trigger in
+                await recorder.handle(profileID: profileID, resources: resources, trigger: trigger)
+            }
+        )
+        let state = MacApplicationState(dependenciesForTesting: dependencies)
+        let model = try XCTUnwrap(state.model)
+        let loaded = await model.reload()
+        XCTAssertTrue(loaded)
+
+        // Load is already satisfied and must be a no-op.
+        await state.load()
+        XCTAssertNil(state.startupError)
+
+        // First refresh runs playlist, blocks re-entry while active, then runs EPG.
+        await recorder.gateNext()
+        state.refresh()
+        await recorder.waitUntilBlocked()
+        XCTAssertTrue(state.isActiveProfileRefreshing)
+        XCTAssertEqual(state.refreshingProfileID, profile.id)
+        state.refresh() // Re-entrant call must be ignored.
+        await recorder.release()
+        try await wait { !state.isActiveProfileRefreshing }
+
+        let firstCalls = await recorder.calls
+        XCTAssertEqual(firstCalls.map(\.resources), [[.playlist], [.epg]])
+
+        // If the profile disappears while playlist refresh runs, EPG refresh must be skipped.
+        await recorder.reset()
+        await recorder.gateNext()
+        state.refresh()
+        await recorder.waitUntilBlocked()
+        try await repository.deleteProfile(id: profile.id)
+        _ = await model.reload()
+        await recorder.release()
+        try await wait { state.refreshingProfileID == nil }
+
+        let callsAfterDelete = await recorder.calls
+        XCTAssertEqual(callsAfterDelete.map(\.resources), [[.playlist]])
+        await state.shutdown()
+    }
+
+    func testShutdownCancelsInFlightRefreshAndClearsRefreshingState() async throws {
+        let now = Date(timeIntervalSince1970: 2_000_000_000)
+        let profile = SourceProfile(
+            id: UUID(), name: "取消刷新源",
+            m3uURL: URL(string: "https://example.invalid/list.m3u")!,
+            epgURL: URL(string: "https://example.invalid/epg.xml")!,
+            m3uRefreshInterval: .manual, epgRefreshInterval: .manual,
+            m3uStatus: ResourceRefreshStatus(), epgStatus: ResourceRefreshStatus(),
+            createdAt: now, updatedAt: now
+        )
+        let repository = RepositorySpy(profiles: [profile], activeProfileID: profile.id)
+        let recorder = MacRefreshGateRecorder()
+        let dependencies = AppDependencies(
+            libraryStartup: LibraryStartup {},
+            foregroundRefreshDriver: ForegroundRefreshDriver(
+                loadProfiles: { [] }, refresh: { _, _, _ in [] }, reportStatus: { _ in }
+            ),
+            backgroundRefreshRegistrar: BackgroundRefreshRegistrar(
+                scheduler: MacBackgroundSchedulerStub(),
+                loadProfiles: { [] }, refresh: { _, _, _ in [] }, reportStatus: { _ in }
+            ),
+            repository: repository,
+            refresh: { profileID, resources, trigger in
+                await recorder.handle(profileID: profileID, resources: resources, trigger: trigger)
+            }
+        )
+        let state = MacApplicationState(dependenciesForTesting: dependencies)
+        _ = await state.model?.reload()
+
+        await recorder.gateNext()
+        state.refresh()
+        await recorder.waitUntilBlocked()
+        XCTAssertEqual(state.refreshingProfileID, profile.id)
+
+        await state.shutdown()
+        XCTAssertNil(state.refreshingProfileID)
+        await recorder.release()
+        let calls = await recorder.calls
+        XCTAssertEqual(calls.map(\.resources), [[.playlist]], "Shutdown must prevent EPG refresh from starting")
+    }
+
+    func testModalSheetFlagsAndReopenCallbackReflectApplicationState() async {
+        let state = MacApplicationState(dependenciesForTesting: .uiTesting(playbackFixture: nil))
+        XCTAssertFalse(state.hasActiveModalSheet)
+        state.showsSourceManager = true
+        XCTAssertTrue(state.hasActiveModalSheet)
+        state.showsSourceManager = false
+        state.showsAddSource = true
+        XCTAssertTrue(state.hasActiveModalSheet)
+        state.showsAddSource = false
+        state.showsProgrammes = true
+        XCTAssertTrue(state.hasActiveModalSheet)
+        state.showsProgrammes = false
+        XCTAssertFalse(state.hasActiveModalSheet)
+
+        XCTAssertFalse(state.focusOrOpenLibraryWindow())
+        var opened = 0
+        state.openLibraryWindow = { opened += 1 }
+        XCTAssertTrue(state.focusOrOpenLibraryWindow())
+        XCTAssertEqual(opened, 1)
+        await state.shutdown()
+    }
+
+    #if !VPLAYER_MACOS_HEADLESS_TESTS
+    func testLibraryWindowWillCloseStopsPlaybackWithoutPiPAndIgnoresUnrelatedWindow() async throws {
+        _ = NSApplication.shared
+        let state = MacApplicationState(dependenciesForTesting: .uiTesting(playbackFixture: nil))
+        let library = NSWindow(contentRect: .init(x: 0, y: 0, width: 900, height: 600),
+            styleMask: [.titled], backing: .buffered, defer: false)
+        let unrelated = NSWindow(contentRect: .init(x: 0, y: 0, width: 400, height: 300),
+            styleMask: [.titled], backing: .buffered, defer: false)
+        defer {
+            library.orderOut(nil)
+            unrelated.orderOut(nil)
+        }
+        state.registerLibraryWindow(library)
+        let req = request("关闭窗口停播")
+        state.replaceSession(for: req)
+        try await wait { state.session?.model.state == .playing(req) }
+
+        // Unrelated window close must not affect library visibility or playback.
+        state.libraryWindowWillClose(unrelated)
+        XCTAssertTrue(state.isLibraryWindowVisible)
+        XCTAssertNotNil(state.session)
+
+        // Closing the tracked library window without active PiP stops playback.
+        state.libraryWindowWillClose(library)
+        XCTAssertFalse(state.isLibraryWindowVisible)
+        try await wait { state.session == nil }
+        await state.shutdown()
+    }
+    #endif
+
     func testModelObserversSyncPlaybackAndProgrammeUpdatesWithoutRootView() async throws {
         let dependencies = AppDependencies.uiTesting(playbackFixture: nil)
         let state = MacApplicationState(dependenciesForTesting: dependencies)
@@ -195,4 +351,66 @@ final class MacPlaybackSessionTests: XCTestCase {
         XCTFail("播放会话未在 2 秒内完成状态切换")
         throw NSError(domain: "MacSessionTest", code: 1)
     }
+}
+
+private actor MacRefreshGateRecorder {
+    struct Call: Sendable {
+        let profileID: UUID
+        let resources: Set<RefreshResource>
+        let trigger: RefreshTrigger
+    }
+
+    private(set) var calls: [Call] = []
+    private var shouldGate = false
+    private var isBlocked = false
+    private var blockWaiters: [CheckedContinuation<Void, Never>] = []
+    private var releaseContinuation: CheckedContinuation<Void, Never>?
+
+    func gateNext() { shouldGate = true }
+
+    func reset() {
+        calls = []
+        shouldGate = false
+        isBlocked = false
+        releaseContinuation?.resume()
+        releaseContinuation = nil
+    }
+
+    func handle(
+        profileID: UUID,
+        resources: Set<RefreshResource>,
+        trigger: RefreshTrigger
+    ) async -> [RefreshOutcome] {
+        calls.append(Call(profileID: profileID, resources: resources, trigger: trigger))
+        if shouldGate {
+            shouldGate = false
+            isBlocked = true
+            let waiters = blockWaiters
+            blockWaiters.removeAll()
+            for waiter in waiters { waiter.resume() }
+            await withCheckedContinuation { releaseContinuation = $0 }
+            isBlocked = false
+        }
+        return resources.map { RefreshOutcome(resource: $0, succeeded: true, message: nil) }
+    }
+
+    func waitUntilBlocked() async {
+        guard !isBlocked else { return }
+        await withCheckedContinuation { blockWaiters.append($0) }
+    }
+
+    func release() {
+        releaseContinuation?.resume()
+        releaseContinuation = nil
+    }
+}
+
+@MainActor
+private final class MacBackgroundSchedulerStub: BackgroundRefreshScheduling {
+    func register(
+        identifier: String,
+        handler: @escaping @MainActor @Sendable (any BackgroundRefreshTask) -> Void
+    ) -> Bool { true }
+    func cancel(identifier: String) {}
+    func submit(identifier: String, earliestBeginDate: Date) async throws {}
 }

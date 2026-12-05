@@ -68,7 +68,7 @@ class AirPlayOutputModeContract(unittest.TestCase):
         text = source('Sources/VPlayerPlayback/Pipeline/PlaybackSessionEventRelay.swift')
         self.require('static let payloadStride = 48', text)
         self.require('validate(MediaPayload.self)', text)
-        tests = source('Tests/VPlayerTests/Playback/Control/Task9ReconstructedRegressionTests.swift')
+        tests = source('Tests/VPlayerTests/Playback/Control/ControlEventRingBufferTests.swift')
         self.require('testPipelineAirPlayOutputMetadataFitsAndRoundTripsInExistingFixedSlot', tests)
 
 

@@ -297,7 +297,7 @@ class IOSSelectedStatusTests(unittest.TestCase):
 
     def test_manifest_includes_release_launch_hook_exclusion(self):
         m = self.module()
-        self.assertIn('VPlayeriOSTests/VPlayerAppStartupTests/testSeededFixtureLaunchFlagIsHonoredOnlyInDebugBuilds', m.DEFAULT_TESTS)
+        self.assertIn('VPlayeriOSTests/AppLaunchAndBootstrapTests/testSeededFixtureLaunchFlagIsHonoredOnlyInDebugBuilds', m.DEFAULT_TESTS)
 
     def test_manifest_includes_worker_service_evidence(self):
         m = self.module()

@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // SPDX-FileComment: Apple App Store distribution is additionally permitted by LICENSE.APPSTORE-EXCEPTION.
 
-import Darwin
 import XCTest
 @testable import VPlayerPlayback
 
@@ -42,14 +41,6 @@ final class SDKFixedStopReleaseTests: XCTestCase {
                 XCTAssertEqual(error as? AVPlayerItemCoordinatorFailure,
                                .operationInFlight)
             }
-
-            let text = "stopIdentity=\(ObjectIdentifier(task)), "
-                + "stopMalloc=\(malloc_size(Unmanaged.passUnretained(task).toOpaque())), "
-                + "failureStride=\(MemoryLayout<AVPlayerItemCoordinatorFailure>.stride), "
-                + "ownedErrorReservation=\(ControlTaskRegistry.ownedControlAllocationReservation.fixedErrorReservation)"
-            let attachment = XCTAttachment(string: text)
-            attachment.lifetime = .keepAlways
-            add(attachment)
         }
     }
 }

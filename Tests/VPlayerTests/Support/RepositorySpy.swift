@@ -73,6 +73,43 @@ actor RepositorySpy: LibraryRepository, RefreshSnapshotCommitting,
         let conditionalRefreshEvents: [ConditionalRefreshEvent]
     }
 
+    private enum GateKind: Hashable, Sendable {
+        case beginRefresh
+        case channelRead
+        case profileRead
+        case create
+        case mappingWrite
+        case activation
+        case deletion
+    }
+
+    private struct AsyncGate {
+        var armed = false
+        var blockedContinuation: CheckedContinuation<Void, Never>?
+        var releaseContinuation: CheckedContinuation<Void, Never>?
+
+        mutating func arm() {
+            armed = true
+        }
+
+        func shouldWaitUntilBlocked() -> Bool {
+            releaseContinuation == nil && armed
+        }
+
+        mutating func consumeArmAndNotifyBlocked() -> Bool {
+            guard armed else { return false }
+            armed = false
+            blockedContinuation?.resume()
+            blockedContinuation = nil
+            return true
+        }
+
+        mutating func release() {
+            releaseContinuation?.resume()
+            releaseContinuation = nil
+        }
+    }
+
     private var storedProfiles: [SourceProfile]
     private var storedActiveProfileID: UUID?
     private var storedChannels: [UUID: [Channel]]
@@ -92,29 +129,10 @@ actor RepositorySpy: LibraryRepository, RefreshSnapshotCommitting,
     private var operationEvents: [OperationEvent] = []
     private var conditionalRefreshEvents: [ConditionalRefreshEvent] = []
     private var failsReads = false
-    private var shouldGateNextChannelRead = false
-    private var blockedChannelReadContinuation: CheckedContinuation<Void, Never>?
-    private var channelReadReleaseContinuation: CheckedContinuation<Void, Never>?
-    private var shouldGateNextActivation = false
+    private var failsEditorWrites = false
     private var shouldFailNextActivation = false
-    private var blockedActivationContinuation: CheckedContinuation<Void, Never>?
-    private var activationReleaseContinuation: CheckedContinuation<Void, Never>?
     private var shouldFailNextDeletion = false
-    private var shouldGateNextDeletion = false
-    private var blockedDeletionContinuation: CheckedContinuation<Void, Never>?
-    private var deletionReleaseContinuation: CheckedContinuation<Void, Never>?
-    private var shouldGateNextProfileRead = false
-    private var blockedProfileReadContinuation: CheckedContinuation<Void, Never>?
-    private var profileReadReleaseContinuation: CheckedContinuation<Void, Never>?
-    private var shouldGateNextCreate = false
-    private var blockedCreateContinuation: CheckedContinuation<Void, Never>?
-    private var createReleaseContinuation: CheckedContinuation<Void, Never>?
-    private var shouldGateNextMappingWrite = false
-    private var blockedMappingWriteContinuation: CheckedContinuation<Void, Never>?
-    private var mappingWriteReleaseContinuation: CheckedContinuation<Void, Never>?
-    private var shouldGateNextBeginRefresh = false
-    private var blockedBeginRefreshContinuation: CheckedContinuation<Void, Never>?
-    private var beginRefreshReleaseContinuation: CheckedContinuation<Void, Never>?
+    private var gates: [GateKind: AsyncGate] = [:]
     private let failedRefreshCommits: Set<RefreshResource>
     private var failsRecordAttempt: Bool
     private var failsRecordFailure: Bool
@@ -168,8 +186,6 @@ actor RepositorySpy: LibraryRepository, RefreshSnapshotCommitting,
         failsReads = enabled
     }
 
-    private var failsEditorWrites = false
-
     func setEditorWriteFailure(_ enabled: Bool) {
         failsEditorWrites = enabled
     }
@@ -195,95 +211,32 @@ actor RepositorySpy: LibraryRepository, RefreshSnapshotCommitting,
         storedActiveProfileID = activeProfileID
     }
 
-    func gateNextBeginRefresh() {
-        shouldGateNextBeginRefresh = true
-    }
+    func gateNextBeginRefresh() { arm(.beginRefresh) }
+    func waitUntilBeginRefreshIsBlocked() async { await waitUntilBlocked(.beginRefresh) }
+    func releaseBeginRefresh() { release(.beginRefresh) }
 
-    func waitUntilBeginRefreshIsBlocked() async {
-        if beginRefreshReleaseContinuation != nil { return }
-        guard shouldGateNextBeginRefresh else { return }
-        await withCheckedContinuation { continuation in
-            blockedBeginRefreshContinuation = continuation
-        }
-    }
-
-    func releaseBeginRefresh() {
-        beginRefreshReleaseContinuation?.resume()
-        beginRefreshReleaseContinuation = nil
-    }
-
-    func gateNextChannelRead() {
-        shouldGateNextChannelRead = true
-    }
-
-    func gateNextProfileRead() {
-        shouldGateNextProfileRead = true
-    }
-
-    func waitUntilProfileReadIsBlocked() async {
-        if profileReadReleaseContinuation != nil { return }
-        guard shouldGateNextProfileRead else { return }
-        await withCheckedContinuation { continuation in
-            blockedProfileReadContinuation = continuation
-        }
-    }
-
-    func releaseProfileRead() {
-        profileReadReleaseContinuation?.resume()
-        profileReadReleaseContinuation = nil
-    }
-
-    func gateNextCreate() {
-        shouldGateNextCreate = true
-    }
-
-    func waitUntilCreateIsBlocked() async {
-        if createReleaseContinuation != nil { return }
-        guard shouldGateNextCreate else { return }
-        await withCheckedContinuation { continuation in
-            blockedCreateContinuation = continuation
-        }
-    }
-
-    func releaseCreate() {
-        createReleaseContinuation?.resume()
-        createReleaseContinuation = nil
-    }
-
-    func gateNextMappingWrite() {
-        shouldGateNextMappingWrite = true
-    }
-
-    func waitUntilMappingWriteIsBlocked() async {
-        if mappingWriteReleaseContinuation != nil { return }
-        guard shouldGateNextMappingWrite else { return }
-        await withCheckedContinuation { continuation in
-            blockedMappingWriteContinuation = continuation
-        }
-    }
-
-    func releaseMappingWrite() {
-        mappingWriteReleaseContinuation?.resume()
-        mappingWriteReleaseContinuation = nil
-    }
-
-    func waitUntilChannelReadIsBlocked() async {
-        if channelReadReleaseContinuation != nil { return }
-        guard shouldGateNextChannelRead else { return }
-        await withCheckedContinuation { continuation in
-            blockedChannelReadContinuation = continuation
-        }
-    }
-
+    func gateNextChannelRead() { arm(.channelRead) }
+    func waitUntilChannelReadIsBlocked() async { await waitUntilBlocked(.channelRead) }
     func releaseChannelRead() {
         operationEvents.append(.channelReadReleased)
-        channelReadReleaseContinuation?.resume()
-        channelReadReleaseContinuation = nil
+        release(.channelRead)
     }
 
-    func gateNextActivation() {
-        shouldGateNextActivation = true
-    }
+    func gateNextProfileRead() { arm(.profileRead) }
+    func waitUntilProfileReadIsBlocked() async { await waitUntilBlocked(.profileRead) }
+    func releaseProfileRead() { release(.profileRead) }
+
+    func gateNextCreate() { arm(.create) }
+    func waitUntilCreateIsBlocked() async { await waitUntilBlocked(.create) }
+    func releaseCreate() { release(.create) }
+
+    func gateNextMappingWrite() { arm(.mappingWrite) }
+    func waitUntilMappingWriteIsBlocked() async { await waitUntilBlocked(.mappingWrite) }
+    func releaseMappingWrite() { release(.mappingWrite) }
+
+    func gateNextActivation() { arm(.activation) }
+    func waitUntilActivationIsBlocked() async { await waitUntilBlocked(.activation) }
+    func releaseActivation() { release(.activation) }
 
     func failNextActivation() {
         shouldFailNextActivation = true
@@ -293,48 +246,15 @@ actor RepositorySpy: LibraryRepository, RefreshSnapshotCommitting,
         shouldFailNextDeletion = true
     }
 
-    func gateNextDeletion() {
-        shouldGateNextDeletion = true
-    }
-
-    func waitUntilDeletionIsBlocked() async {
-        if deletionReleaseContinuation != nil { return }
-        guard shouldGateNextDeletion else { return }
-        await withCheckedContinuation { continuation in
-            blockedDeletionContinuation = continuation
-        }
-    }
-
-    func releaseDeletion() {
-        deletionReleaseContinuation?.resume()
-        deletionReleaseContinuation = nil
-    }
-
-    func waitUntilActivationIsBlocked() async {
-        if activationReleaseContinuation != nil { return }
-        guard shouldGateNextActivation else { return }
-        await withCheckedContinuation { continuation in
-            blockedActivationContinuation = continuation
-        }
-    }
-
-    func releaseActivation() {
-        activationReleaseContinuation?.resume()
-        activationReleaseContinuation = nil
-    }
+    func gateNextDeletion() { arm(.deletion) }
+    func waitUntilDeletionIsBlocked() async { await waitUntilBlocked(.deletion) }
+    func releaseDeletion() { release(.deletion) }
 
     func profiles() async throws -> [SourceProfile] {
         if failsReads { throw InjectedError.read }
         profileLookupCount += 1
         profileReadPlaylistStates.append(contentsOf: storedProfiles.map(\.m3uStatus.state))
-        if shouldGateNextProfileRead {
-            shouldGateNextProfileRead = false
-            blockedProfileReadContinuation?.resume()
-            blockedProfileReadContinuation = nil
-            await withCheckedContinuation { continuation in
-                profileReadReleaseContinuation = continuation
-            }
-        }
+        await pauseIfArmed(.profileRead)
         return storedProfiles
     }
 
@@ -346,14 +266,7 @@ actor RepositorySpy: LibraryRepository, RefreshSnapshotCommitting,
 
     func createProfile(_ input: ValidatedSourceProfileInput, now: Date) async throws -> SourceProfile {
         if failsEditorWrites { throw InjectedError.editorWrite }
-        if shouldGateNextCreate {
-            shouldGateNextCreate = false
-            blockedCreateContinuation?.resume()
-            blockedCreateContinuation = nil
-            await withCheckedContinuation { continuation in
-                createReleaseContinuation = continuation
-            }
-        }
+        await pauseIfArmed(.create)
         let profile = SourceProfile(
             id: UUID(),
             name: input.name,
@@ -388,14 +301,7 @@ actor RepositorySpy: LibraryRepository, RefreshSnapshotCommitting,
 
     func deleteProfile(id: UUID) async throws {
         operationEvents.append(.deletionStarted(id))
-        if shouldGateNextDeletion {
-            shouldGateNextDeletion = false
-            blockedDeletionContinuation?.resume()
-            blockedDeletionContinuation = nil
-            await withCheckedContinuation { continuation in
-                deletionReleaseContinuation = continuation
-            }
-        }
+        await pauseIfArmed(.deletion)
         if shouldFailNextDeletion {
             shouldFailNextDeletion = false
             throw InjectedError.deleteProfile
@@ -416,14 +322,7 @@ actor RepositorySpy: LibraryRepository, RefreshSnapshotCommitting,
         operationEvents.append(.activationStarted(id))
         let shouldFail = shouldFailNextActivation
         shouldFailNextActivation = false
-        if shouldGateNextActivation {
-            shouldGateNextActivation = false
-            blockedActivationContinuation?.resume()
-            blockedActivationContinuation = nil
-            await withCheckedContinuation { continuation in
-                activationReleaseContinuation = continuation
-            }
-        }
+        await pauseIfArmed(.activation)
         if shouldFail {
             throw InjectedError.setActiveProfile
         }
@@ -435,14 +334,7 @@ actor RepositorySpy: LibraryRepository, RefreshSnapshotCommitting,
         _ = try profileIndex(profileID)
         channelLookupCount += 1
         let result = storedChannels[profileID, default: []]
-        if shouldGateNextChannelRead {
-            shouldGateNextChannelRead = false
-            blockedChannelReadContinuation?.resume()
-            blockedChannelReadContinuation = nil
-            await withCheckedContinuation { continuation in
-                channelReadReleaseContinuation = continuation
-            }
-        }
+        await pauseIfArmed(.channelRead)
         return result
     }
 
@@ -529,7 +421,7 @@ actor RepositorySpy: LibraryRepository, RefreshSnapshotCommitting,
         channelID: String,
         xmltvChannelID: String?
     ) async throws {
-        await waitAtMappingWriteGateIfNeeded()
+        await pauseIfArmed(.mappingWrite)
         _ = try profileIndex(profileID)
         storedManualMappings[profileID, default: [:]][channelID] = xmltvChannelID
     }
@@ -539,7 +431,7 @@ actor RepositorySpy: LibraryRepository, RefreshSnapshotCommitting,
         channelID: String,
         xmltvChannelID: String?
     ) async throws -> Bool {
-        await waitAtMappingWriteGateIfNeeded()
+        await pauseIfArmed(.mappingWrite)
         if failsEditorWrites { throw InjectedError.editorWrite }
         _ = try profileIndex(profileID)
         guard storedActiveProfileID == profileID,
@@ -647,14 +539,7 @@ actor RepositorySpy: LibraryRepository, RefreshSnapshotCommitting,
         context: RefreshSourceContext,
         at: Date
     ) async throws -> Bool {
-        if shouldGateNextBeginRefresh {
-            shouldGateNextBeginRefresh = false
-            blockedBeginRefreshContinuation?.resume()
-            blockedBeginRefreshContinuation = nil
-            await withCheckedContinuation { continuation in
-                beginRefreshReleaseContinuation = continuation
-            }
-        }
+        await pauseIfArmed(.beginRefresh)
         guard !failsRecordAttempt else { throw InjectedError.recordAttempt }
         let index = try profileIndex(profileID)
         guard refreshContextMatches(
@@ -764,21 +649,33 @@ actor RepositorySpy: LibraryRepository, RefreshSnapshotCommitting,
 
     func purgeUnreferencedSnapshots() throws {}
 
+    private func arm(_ kind: GateKind) {
+        gates[kind, default: AsyncGate()].arm()
+    }
+
+    private func waitUntilBlocked(_ kind: GateKind) async {
+        guard gates[kind]?.shouldWaitUntilBlocked() == true else { return }
+        await withCheckedContinuation { continuation in
+            gates[kind, default: AsyncGate()].blockedContinuation = continuation
+        }
+    }
+
+    private func pauseIfArmed(_ kind: GateKind) async {
+        guard gates[kind]?.consumeArmAndNotifyBlocked() == true else { return }
+        await withCheckedContinuation { continuation in
+            gates[kind, default: AsyncGate()].releaseContinuation = continuation
+        }
+    }
+
+    private func release(_ kind: GateKind) {
+        gates[kind]?.release()
+    }
+
     private func profileIndex(_ id: UUID) throws -> Int {
         guard let index = storedProfiles.firstIndex(where: { $0.id == id }) else {
             throw LibraryRepositoryError.profileNotFound
         }
         return index
-    }
-
-    private func waitAtMappingWriteGateIfNeeded() async {
-        guard shouldGateNextMappingWrite else { return }
-        shouldGateNextMappingWrite = false
-        blockedMappingWriteContinuation?.resume()
-        blockedMappingWriteContinuation = nil
-        await withCheckedContinuation { continuation in
-            mappingWriteReleaseContinuation = continuation
-        }
     }
 
     private func updateStatus(

@@ -458,6 +458,143 @@ final class HLSResourceTransportTests: XCTestCase {
             XCTAssertEqual(error as? HLSSourceError, .unsupportedMedia)
         }
     }
+
+    func testNonServerTrustAuthenticationChallengeIsCancelledWithoutCredentialLeak() async throws {
+        let probe = AuthChallengeSpy()
+        ChallengeSourceHTTPProtocol.spy = probe
+        defer { ChallengeSourceHTTPProtocol.spy = nil }
+
+        let customTransport = URLSessionHLSResourceTransport {
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.protocolClasses = [ChallengeSourceHTTPProtocol.self]
+            return configuration
+        }
+        let context = try sourceContext(url: URL(string: "https://challenge.test/protected")!)
+        let req = HLSResourceRequest(url: context.entryURL, headers: context.headers,
+            maximumBytes: 1_024, deadline: HLSMonotonicClock.deadline(seconds: 5), mode: .complete)
+        do {
+            _ = try await customTransport.fetch(req)
+            XCTFail("Non-ServerTrust authentication challenge must be cancelled, not admitted")
+        } catch {
+            XCTAssertEqual(error as? HLSSourceError, .network)
+        }
+        XCTAssertTrue(probe.cancelCount > 0 || probe.stopLoadingCount > 0,
+            "Delegate must cancel non-ServerTrust authentication challenges (cancel=\(probe.cancelCount) stop=\(probe.stopLoadingCount))")
+        XCTAssertEqual(probe.defaultHandlingCount, 0)
+        XCTAssertEqual(probe.useCredentialCount, 0)
+        XCTAssertEqual(probe.continueWithoutCredentialCount, 0)
+    }
+
+    func testRequestPreChecksRejectInvalidBoundsRangesAndSchemesBeforeStartingHTTP() async throws {
+        let fixture = AcquisitionHTTPFixture(body: Data())
+        defer { fixture.remove() }
+        let context = try sourceContext(url: fixture.url)
+
+        // Unsupported URL scheme -> .invalidURL before starting HTTP.
+        do {
+            let badScheme = HLSResourceRequest(url: URL(string: "ftp://acquisition.test/file.ts")!,
+                headers: context.headers, maximumBytes: 1_024, deadline: HLSMonotonicClock.deadline(seconds: 10), mode: .complete)
+            _ = try await fixture.transport.fetch(badScheme)
+            XCTFail("Non-HTTP(S) scheme must be rejected before starting HTTP")
+        } catch { XCTAssertEqual(error as? HLSSourceError, .invalidURL) }
+
+        // Invalid maximumBytes & byte range bounds -> .byteLimit before starting HTTP.
+        let invalidRequests: [HLSResourceRequest] = [
+            .init(url: fixture.url, headers: context.headers, maximumBytes: 0, deadline: HLSMonotonicClock.deadline(seconds: 10), mode: .complete),
+            .init(url: fixture.url, headers: context.headers, maximumBytes: 8 * 1_024 * 1_024 + 1, deadline: HLSMonotonicClock.deadline(seconds: 10), mode: .complete),
+            .init(url: fixture.url, headers: context.headers, range: .init(offset: -1, length: 4), maximumBytes: 1_024, deadline: HLSMonotonicClock.deadline(seconds: 10), mode: .complete),
+            .init(url: fixture.url, headers: context.headers, range: .init(offset: 0, length: 0), maximumBytes: 1_024, deadline: HLSMonotonicClock.deadline(seconds: 10), mode: .complete),
+            .init(url: fixture.url, headers: context.headers, range: .init(offset: 0, length: 2_048), maximumBytes: 1_024, deadline: HLSMonotonicClock.deadline(seconds: 10), mode: .complete),
+            .init(url: fixture.url, headers: context.headers, range: .init(offset: Int64.max - 2, length: 4), maximumBytes: 1_024, deadline: HLSMonotonicClock.deadline(seconds: 10), mode: .complete)
+        ]
+        for invalid in invalidRequests {
+            do {
+                _ = try await fixture.transport.fetch(invalid)
+                XCTFail("Invalid request parameter must be rejected before starting HTTP")
+            } catch { XCTAssertEqual(error as? HLSSourceError, .byteLimit) }
+        }
+        XCTAssertTrue(fixture.startedRequests.isEmpty)
+    }
+
+    func testStandardCompleteFetchMapsURLErrorTimedOutToDeadlineAndConnectFailureToNetwork() async throws {
+        do {
+            _ = try await transport().fetch(request("/timeout"))
+            XCTFail("NSURLErrorTimedOut must throw .deadline")
+        } catch { XCTAssertEqual(error as? HLSSourceError, .deadline) }
+
+        do {
+            _ = try await transport().fetch(request("/connect-fail"))
+            XCTFail("Non-timeout URLError must throw .network")
+        } catch { XCTAssertEqual(error as? HLSSourceError, .network) }
+    }
+}
+
+private final class AuthChallengeSpy: NSObject, URLAuthenticationChallengeSender, @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = 0, defaultHandled = 0, usedCredential = 0, continuedWithoutCredential = 0, stopped = 0
+    private var onResolution: (@Sendable () -> Void)?
+    var cancelCount: Int { lock.withLock { cancelled } }
+    var defaultHandlingCount: Int { lock.withLock { defaultHandled } }
+    var useCredentialCount: Int { lock.withLock { usedCredential } }
+    var continueWithoutCredentialCount: Int { lock.withLock { continuedWithoutCredential } }
+    var stopLoadingCount: Int { lock.withLock { stopped } }
+
+    func setResolutionHandler(_ handler: @escaping @Sendable () -> Void) {
+        lock.withLock { onResolution = handler }
+    }
+
+    func recordStopLoading() {
+        lock.withLock { stopped += 1; onResolution = nil }
+    }
+
+    private func finish() {
+        let callback = lock.withLock { () -> (@Sendable () -> Void)? in
+            defer { onResolution = nil }
+            return onResolution
+        }
+        callback?()
+    }
+
+    func use(_ credential: URLCredential, for challenge: URLAuthenticationChallenge) {
+        lock.withLock { usedCredential += 1 }
+        finish()
+    }
+    func continueWithoutCredential(for challenge: URLAuthenticationChallenge) {
+        lock.withLock { continuedWithoutCredential += 1 }
+        finish()
+    }
+    func cancel(_ challenge: URLAuthenticationChallenge) {
+        lock.withLock { cancelled += 1 }
+        finish()
+    }
+    func performDefaultHandling(for challenge: URLAuthenticationChallenge) {
+        lock.withLock { defaultHandled += 1 }
+        finish()
+    }
+}
+
+private final class ChallengeSourceHTTPProtocol: URLProtocol, @unchecked Sendable {
+    nonisolated(unsafe) static var spy: AuthChallengeSpy?
+    override class func canInit(with request: URLRequest) -> Bool { request.url?.host == "challenge.test" }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        guard let spy = Self.spy else {
+            client?.urlProtocol(self, didFailWithError: URLError(.cancelled))
+            return
+        }
+        spy.setResolutionHandler { [weak self] in
+            guard let self else { return }
+            self.client?.urlProtocol(self, didFailWithError: URLError(.userAuthenticationRequired))
+        }
+        let space = URLProtectionSpace(host: "challenge.test", port: 443, protocol: "https",
+            realm: "Restricted", authenticationMethod: NSURLAuthenticationMethodClientCertificate)
+        let challenge = URLAuthenticationChallenge(protectionSpace: space, proposedCredential: nil,
+            previousFailureCount: 0, failureResponse: nil, error: nil, sender: spy)
+        client?.urlProtocol(self, didReceive: challenge)
+    }
+    override func stopLoading() {
+        Self.spy?.recordStopLoading()
+    }
 }
 
 private final class SourceHTTPProtocol: URLProtocol, @unchecked Sendable {
@@ -469,6 +606,14 @@ private final class SourceHTTPProtocol: URLProtocol, @unchecked Sendable {
             let destination = URL(string: "https://other.test/final")!
             let response = HTTPURLResponse(url: url, statusCode: 302, httpVersion: "HTTP/1.1", headerFields: ["Location": destination.absoluteString])!
             client?.urlProtocol(self, wasRedirectedTo: URLRequest(url: destination), redirectResponse: response)
+            return
+        }
+        if url.path == "/timeout" {
+            client?.urlProtocol(self, didFailWithError: URLError(.timedOut))
+            return
+        }
+        if url.path == "/connect-fail" {
+            client?.urlProtocol(self, didFailWithError: URLError(.cannotConnectToHost))
             return
         }
         let body: Data

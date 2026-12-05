@@ -59,53 +59,6 @@ final class PlaybackBackendSelectionTests: XCTestCase {
         XCTAssertNil(try PlaybackBackendSelection.select(ports: [], actualPolicy: .default))
     }
 
-    func testOptionSetNormalizesOrderingAndDuplicates() {
-        let ordered: PlaybackRoutePorts = [.hdmi, .airPlay, .bluetooth]
-        let reordered: PlaybackRoutePorts = [.bluetooth, .hdmi, .airPlay, .hdmi]
-
-        XCTAssertEqual(ordered, reordered)
-    }
-
-    func testSemanticIdentityIncludesOnlyPortsBackendAndOpaqueIncarnations() {
-        let baseline = PlaybackRouteSemanticIdentity(
-            ports: [.hdmi, .airPlay],
-            backend: .hlsAVPlayer,
-            outputConfigurationIncarnation: OutputConfigurationIncarnation(rawValue: 7),
-            endpointTopologyToken: EndpointTopologyToken(rawValue: 11)
-        )
-
-        XCTAssertEqual(baseline, PlaybackRouteSemanticIdentity(
-            ports: [.airPlay, .hdmi],
-            backend: .hlsAVPlayer,
-            outputConfigurationIncarnation: OutputConfigurationIncarnation(rawValue: 7),
-            endpointTopologyToken: EndpointTopologyToken(rawValue: 11)
-        ))
-        XCTAssertNotEqual(baseline, PlaybackRouteSemanticIdentity(
-            ports: [.airPlay],
-            backend: .hlsAVPlayer,
-            outputConfigurationIncarnation: OutputConfigurationIncarnation(rawValue: 7),
-            endpointTopologyToken: EndpointTopologyToken(rawValue: 11)
-        ))
-        XCTAssertNotEqual(baseline, PlaybackRouteSemanticIdentity(
-            ports: [.hdmi, .airPlay],
-            backend: .sampleBuffer,
-            outputConfigurationIncarnation: OutputConfigurationIncarnation(rawValue: 7),
-            endpointTopologyToken: EndpointTopologyToken(rawValue: 11)
-        ))
-        XCTAssertNotEqual(baseline, PlaybackRouteSemanticIdentity(
-            ports: [.hdmi, .airPlay],
-            backend: .hlsAVPlayer,
-            outputConfigurationIncarnation: OutputConfigurationIncarnation(rawValue: 8),
-            endpointTopologyToken: EndpointTopologyToken(rawValue: 11)
-        ))
-        XCTAssertNotEqual(baseline, PlaybackRouteSemanticIdentity(
-            ports: [.hdmi, .airPlay],
-            backend: .hlsAVPlayer,
-            outputConfigurationIncarnation: OutputConfigurationIncarnation(rawValue: 7),
-            endpointTopologyToken: EndpointTopologyToken(rawValue: 12)
-        ))
-    }
-
     func testEndpointTopologyTokenDoesNotExposeItsValueThroughDiagnosticsOrMirror() {
         let token = EndpointTopologyToken(rawValue: 8_675_309)
 

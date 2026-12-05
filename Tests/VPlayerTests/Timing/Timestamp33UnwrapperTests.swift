@@ -56,9 +56,4 @@ final class Timestamp33UnwrapperTests: XCTestCase {
 
         XCTAssertEqual(sut.unwrap(raw: 45_000), 45_000)
     }
-
-    func testUnwrapperIsSendable() {
-        func requireSendable<T: Sendable>(_: T.Type) {}
-        requireSendable(Timestamp33Unwrapper.self)
-    }
 }

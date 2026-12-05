@@ -298,7 +298,11 @@ static void vpff_lowercase_ascii_scheme(char *url, size_t scheme_size) {
     }
 }
 
-static bool vpff_normalize_direct_child_scheme(char *url, size_t size) {
+static bool vpff_normalize_direct_child_scheme(
+    char *url,
+    size_t size,
+    bool *uses_http
+) {
     static const char http[] = "http://";
     static const char https[] = "https://";
     static const char data[] = "data:";
@@ -309,6 +313,9 @@ static bool vpff_normalize_direct_child_scheme(char *url, size_t size) {
             sizeof(http) - 1
         )) {
         vpff_lowercase_ascii_scheme(url, sizeof("http") - 1);
+        if (uses_http != NULL) {
+            *uses_http = true;
+        }
         return true;
     }
     if (vpff_has_ascii_prefix_case_insensitive(
@@ -318,6 +325,9 @@ static bool vpff_normalize_direct_child_scheme(char *url, size_t size) {
             sizeof(https) - 1
         )) {
         vpff_lowercase_ascii_scheme(url, sizeof("https") - 1);
+        if (uses_http != NULL) {
+            *uses_http = true;
+        }
         return true;
     }
     if (vpff_has_ascii_prefix_case_insensitive(
@@ -327,15 +337,22 @@ static bool vpff_normalize_direct_child_scheme(char *url, size_t size) {
             sizeof(data) - 1
         )) {
         vpff_lowercase_ascii_scheme(url, sizeof("data") - 1);
+        if (uses_http != NULL) {
+            *uses_http = false;
+        }
         return true;
     }
     return false;
 }
 
-static bool vpff_normalize_child_url(char *url, size_t size) {
+static bool vpff_normalize_child_url(
+    char *url,
+    size_t size,
+    bool *uses_http
+) {
     static const char crypto_plus[] = "crypto+";
     static const char crypto_colon[] = "crypto:";
-    if (vpff_normalize_direct_child_scheme(url, size)) {
+    if (vpff_normalize_direct_child_scheme(url, size, uses_http)) {
         return true;
     }
 
@@ -361,7 +378,8 @@ static bool vpff_normalize_child_url(char *url, size_t size) {
     vpff_lowercase_ascii_scheme(url, sizeof("crypto") - 1);
     return vpff_normalize_direct_child_scheme(
         url + nested_offset,
-        size - nested_offset
+        size - nested_offset,
+        uses_http
     );
 }
 
@@ -401,7 +419,8 @@ static int vpff_io_open(
         return AVERROR(ENOMEM);
     }
     memcpy(normalized_url, url, url_size + 1);
-    if (!vpff_normalize_child_url(normalized_url, url_size)) {
+    bool uses_http = false;
+    if (!vpff_normalize_child_url(normalized_url, url_size, &uses_http)) {
         free(normalized_url);
         return AVERROR(EACCES);
     }
@@ -421,6 +440,15 @@ static int vpff_io_open(
         VPFF_PROTOCOL_WHITELIST,
         0
     );
+    if (result >= 0 && uses_http) {
+        // Explicit empty string overrides FFmpeg's getenv("http_proxy") fallback
+        // in both http.c and tls.c (non-NULL s->http_proxy disables proxy lookup
+        // and forwards "" to tls:// so HTTPS never tries the uncompiled
+        // httpproxy:// protocol). Set on every io_open because
+        // ffio_copy_url_options drops empty-string options before HLS opens
+        // child playlists, segments, or encryption keys.
+        result = av_dict_set(effective_options, "http_proxy", "", 0);
+    }
     if (result >= 0) {
         AVIOInterruptCB interrupt = {
             .callback = vpff_interrupt,
@@ -435,7 +463,8 @@ static int vpff_io_open(
         );
     }
     if (result >= 0 &&
-        av_dict_get(*effective_options, "protocol_whitelist", NULL, 0) != NULL) {
+        (av_dict_get(*effective_options, "protocol_whitelist", NULL, 0) != NULL ||
+         (uses_http && av_dict_get(*effective_options, "http_proxy", NULL, 0) != NULL))) {
         avio_closep(io);
         result = AVERROR_OPTION_NOT_FOUND;
     }
@@ -3491,6 +3520,9 @@ static int vpff_set_open_options(
         );
     }
     if (result >= 0) {
+        result = av_dict_set(options, "http_proxy", "", 0);
+    }
+    if (result >= 0) {
         // Keep one complete segment between playback and the live edge. Starting
         // at -1 gives FFmpeg exactly one target-duration segment to consume while
         // its HLS demuxer waits that same target duration before the next playlist
@@ -3564,7 +3596,7 @@ static int32_t vpff_demuxer_create_common(
     }
     memcpy(demuxer->url, url_bytes, url_size);
     demuxer->url[url_size] = '\0';
-    if (!vpff_normalize_direct_child_scheme(demuxer->url, url_size)) {
+    if (!vpff_normalize_direct_child_scheme(demuxer->url, url_size, NULL)) {
         free(demuxer->url);
         free(demuxer);
         return -EINVAL;

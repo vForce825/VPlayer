@@ -107,6 +107,11 @@ enum AudioSessionBlockingCallAction: Sendable, Equatable {
     case complete(AudioSessionBlockingCallReturned, lane: AudioSessionBlockingCallLane)
 }
 
+enum RouteBoundaryTimeoutCause: Sendable, Equatable {
+    case ordinaryRoute
+    case deadline(OutputResourcePhase)
+}
+
 struct AudioSessionBlockingCallCompletion: Sendable, Equatable {
     enum Disposition: Sendable, Equatable { case accepted, settled, failed }
     let disposition: Disposition
@@ -115,6 +120,7 @@ struct AudioSessionBlockingCallCompletion: Sendable, Equatable {
     var reactivationReceipt: AudioSessionReactivationCompletionReceipt? = nil
     var terminalOwner: OutputTransitionOwnerTicket? = nil
     var terminalRecoveryFailureStage: PlaybackAudioSessionRecoveryFailureStage? = nil
+    var routeBoundaryTimeout: RouteBoundaryTimeoutCause? = nil
 }
 
 /// 唯一Authority在真实SDK activation完成CAS中签发；不能用当前快照补造成功。
@@ -159,7 +165,8 @@ enum AudioSessionBlockingCallApplication: Sendable, Equatable {
     /// claim没有SDK结果；此更新只供Cell在原锁内应用，再向调用者返回普通拒绝。
     case claimRejected(
         PlaybackOutputSafetyState, freezeGeneration: UInt64,
-        audioAdmissionFenceRevision: UInt64, failure: PlaybackSafetyFailure?)
+        audioAdmissionFenceRevision: UInt64, failure: PlaybackSafetyFailure?,
+        routeBoundaryTimeout: RouteBoundaryTimeoutCause? = nil)
     case completed(
         AudioSessionBlockingCallCompletion, PlaybackOutputSafetyState,
         freezeGeneration: UInt64, audioAdmissionFenceRevision: UInt64)
@@ -175,6 +182,14 @@ final class AudioSessionBlockingCallLane: Sendable, Equatable {
     private let sdk: any PlaybackAudioSessionSDK
 
     init(sdk: any PlaybackAudioSessionSDK) { self.sdk = sdk }
+
+    #if DEBUG
+    func debugDrainSyncQueue() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            queue.async { continuation.resume() }
+        }
+    }
+    #endif
 
     /// 唯一绑定SDK的固定随机源；不领取AudioSession permit，也不签发receipt。
     func makeEndpointSalt() -> AudioSessionEndpointSalt? {

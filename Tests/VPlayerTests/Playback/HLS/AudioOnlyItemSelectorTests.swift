@@ -2,209 +2,289 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // SPDX-FileComment: Apple App Store distribution is additionally permitted by LICENSE.APPSTORE-EXCEPTION.
 
-import XCTest
 import CoreMedia
+import XCTest
 @testable import VPlayerPlayback
 
 final class AudioOnlyItemSelectorTests: XCTestCase {
 
     func testAudioOnlyFivePointOneFailsCompressedAndSelectsFidelityAAC() async throws {
-        let harness = AudioOnlySelectorTestHarness.fivePointOne()
+        let harness = try AudioOnlySelectorTestHarness.fivePointOne()
         harness.failCompressedProbe()
-        try await harness.select()
-        XCTAssertEqual(harness.selectedRendition, .fidelityAAC)
+        let result = try await harness.select()
+        XCTAssertEqual(result.selectedRendition, .fidelityAAC)
+        XCTAssertEqual(result.selectedBundle.renditionKind, .fidelityAAC)
+        XCTAssertEqual(result.selectedBundle.currentPhase, .committed)
+        XCTAssertEqual(result.selectedBundle.mediaPlaylistURL.pathComponents.suffix(2), ["fidelity-aac", "index.m3u8"])
         XCTAssertEqual(harness.maximumConcurrentProbes, 1)
-        XCTAssertEqual(harness.videoResourceCount, 0)
-        XCTAssertEqual(harness.masterPlaylistCount, 0)
+        XCTAssertTrue(harness.candidateCleanedUp(ordinal: 0))
+        XCTAssertTrue(harness.candidateCleanedUp(ordinal: 2))
+        XCTAssertTrue(harness.isCompressedGateRetired)
+        XCTAssertTrue(harness.isSharedDecoderLeaseAlive)
     }
 
     func testAudioOnlyFivePointOneCompressedSucceedsFirst() async throws {
-        let harness = AudioOnlySelectorTestHarness.fivePointOne()
-        try await harness.select()
-        XCTAssertEqual(harness.selectedRendition, .compressed)
+        let harness = try AudioOnlySelectorTestHarness.fivePointOne()
+        let result = try await harness.select()
+        XCTAssertEqual(result.selectedRendition, .compressed)
+        XCTAssertEqual(result.selectedBundle.renditionKind, .compressed)
+        XCTAssertEqual(result.selectedBundle.currentPhase, .committed)
+        XCTAssertEqual(result.selectedBundle.mediaPlaylistURL.pathComponents.suffix(2), ["compressed", "index.m3u8"])
         XCTAssertEqual(harness.maximumConcurrentProbes, 1)
-        XCTAssertEqual(harness.videoResourceCount, 0)
-        XCTAssertEqual(harness.masterPlaylistCount, 0)
         XCTAssertEqual(harness.didProbeCandidate(ordinal: 1), false)
         XCTAssertEqual(harness.didProbeCandidate(ordinal: 2), false)
+        XCTAssertTrue(harness.candidateCleanedUp(ordinal: 1))
+        XCTAssertTrue(harness.candidateCleanedUp(ordinal: 2))
+        XCTAssertFalse(harness.isCompressedGateRetired)
+        XCTAssertTrue(harness.isSharedDecoderLeaseAlive)
     }
 
     func testAudioOnlyFivePointOneFallsBackToStereoWhenFidelityFails() async throws {
-        let harness = AudioOnlySelectorTestHarness.fivePointOne()
+        let harness = try AudioOnlySelectorTestHarness.fivePointOne()
         harness.failCompressedProbe()
         harness.failFidelityAACProbe()
-        try await harness.select()
-        XCTAssertEqual(harness.selectedRendition, .compatibilityStereo(reason: .probeFailed))
+        let result = try await harness.select()
+        XCTAssertEqual(result.selectedRendition, .compatibilityStereo(reason: .probeFailed))
+        XCTAssertEqual(result.selectedBundle.renditionKind, .compatibilityStereo)
+        XCTAssertEqual(result.selectedBundle.currentPhase, .committed)
+        XCTAssertEqual(result.selectedBundle.mediaPlaylistURL.pathComponents.suffix(2), ["stereo-compatibility", "index.m3u8"])
         XCTAssertEqual(harness.maximumConcurrentProbes, 1)
-        XCTAssertEqual(harness.videoResourceCount, 0)
-        XCTAssertEqual(harness.masterPlaylistCount, 0)
-        XCTAssertNotNil(harness.compatibilityStereoDiagnostic)
-        XCTAssertTrue(harness.compatibilityStereoDiagnostic?.contains("probeFailed") == true)
+        XCTAssertTrue(harness.candidateCleanedUp(ordinal: 0))
+        XCTAssertTrue(harness.candidateCleanedUp(ordinal: 1))
+        XCTAssertNotNil(result.diagnostic)
+        XCTAssertTrue(result.diagnostic?.contains("probeFailed") == true)
+        XCTAssertTrue(harness.isCompressedGateRetired)
+        XCTAssertTrue(harness.isSharedDecoderLeaseAlive)
     }
 
     func testAudioOnlyFivePointOneFallsBackToStereoWhenFidelityTimesOut() async throws {
-        let harness = AudioOnlySelectorTestHarness.fivePointOne()
+        let harness = try AudioOnlySelectorTestHarness.fivePointOne()
         harness.failCompressedProbe()
         harness.timeoutFidelityAACProbe()
-        try await harness.select()
-        XCTAssertEqual(harness.selectedRendition, .compatibilityStereo(reason: .probeTimedOut))
+        let result = try await harness.select()
+        XCTAssertEqual(result.selectedRendition, .compatibilityStereo(reason: .probeTimedOut))
+        XCTAssertEqual(result.selectedBundle.currentPhase, .committed)
         XCTAssertEqual(harness.maximumConcurrentProbes, 1)
-        XCTAssertNotNil(harness.compatibilityStereoDiagnostic)
-        XCTAssertTrue(harness.compatibilityStereoDiagnostic?.contains("probeTimedOut") == true)
+        XCTAssertNotNil(result.diagnostic)
+        XCTAssertTrue(result.diagnostic?.contains("probeTimedOut") == true)
     }
 
     func testAudioOnlyStereoSourceDeduplicatesFidelityAndCompatibility() async throws {
-        let harness = AudioOnlySelectorTestHarness.stereo()
+        let harness = try AudioOnlySelectorTestHarness.stereo()
         harness.failCompressedProbe()
-        try await harness.select()
-        XCTAssertEqual(harness.selectedRendition, .fidelityAAC)
+        let result = try await harness.select()
+        XCTAssertEqual(result.selectedRendition, .fidelityAAC)
         XCTAssertEqual(harness.candidateCount, 2)
-        XCTAssertEqual(harness.videoResourceCount, 0)
-        XCTAssertEqual(harness.masterPlaylistCount, 0)
+        XCTAssertEqual(harness.candidates.map(\.renditionKind), [.compressed, .fidelityAAC])
+        XCTAssertEqual(result.selectedBundle.mediaPlaylistURL.pathComponents.suffix(2), ["fidelity-aac", "index.m3u8"])
+        XCTAssertTrue(harness.candidateCleanedUp(ordinal: 0))
     }
 
     func testAudioOnlyMonoSourceGeneratesFidelityAndStereoCompatibility() async throws {
-        let harness = AudioOnlySelectorTestHarness.mono()
+        let harness = try AudioOnlySelectorTestHarness.mono()
         harness.failCompressedProbe()
-        try await harness.select()
-        XCTAssertEqual(harness.selectedRendition, .fidelityAAC)
+        let result = try await harness.select()
+        XCTAssertEqual(result.selectedRendition, .fidelityAAC)
         XCTAssertEqual(harness.candidateCount, 3)
-        XCTAssertEqual(harness.videoResourceCount, 0)
-        XCTAssertEqual(harness.masterPlaylistCount, 0)
+        XCTAssertEqual(harness.candidates.map(\.renditionKind), [.compressed, .fidelityAAC, .compatibilityStereo])
+        XCTAssertEqual(result.selectedBundle.mediaPlaylistURL.pathComponents.suffix(2), ["fidelity-aac", "index.m3u8"])
+        XCTAssertTrue(harness.candidateCleanedUp(ordinal: 0))
+        XCTAssertTrue(harness.candidateCleanedUp(ordinal: 2))
     }
 
     func testOuterBudgetSuffixChecks19Vs20SecondsForCompressed() async throws {
         // 19s: Compressed candidate needs 20s (5s probe + 1s cleanup + 14s suffix for m=2) -> skipped
-        let harness19 = AudioOnlySelectorTestHarness.fivePointOne()
+        let harness19 = try AudioOnlySelectorTestHarness.fivePointOne()
         harness19.setOuterRemainingBudget(19.0)
-        try await harness19.select()
-        XCTAssertEqual(harness19.selectedRendition, .fidelityAAC)
+        let result19 = try await harness19.select()
+        XCTAssertEqual(result19.selectedRendition, .fidelityAAC)
         XCTAssertEqual(harness19.didProbeCandidate(ordinal: 0), false)
         XCTAssertEqual(harness19.didProbeCandidate(ordinal: 1), true)
 
         // 20s: Compressed candidate has sufficient budget -> probed and selected
-        let harness20 = AudioOnlySelectorTestHarness.fivePointOne()
+        let harness20 = try AudioOnlySelectorTestHarness.fivePointOne()
         harness20.setOuterRemainingBudget(20.0)
-        try await harness20.select()
-        XCTAssertEqual(harness20.selectedRendition, .compressed)
+        let result20 = try await harness20.select()
+        XCTAssertEqual(result20.selectedRendition, .compressed)
         XCTAssertEqual(harness20.didProbeCandidate(ordinal: 0), true)
     }
 
     func testOuterBudgetSuffixChecks13Vs14SecondsForFidelityAAC() async throws {
-        // Compressed fails probe
         // 13s: Fidelity AAC needs 14s (5s probe + 1s cleanup + 8s suffix for m=1) -> skipped
-        let harness13 = AudioOnlySelectorTestHarness.fivePointOne()
+        let harness13 = try AudioOnlySelectorTestHarness.fivePointOne()
         harness13.failCompressedProbe()
         harness13.setOuterRemainingBudget(13.0)
-        try await harness13.select()
-        XCTAssertEqual(harness13.selectedRendition, .compatibilityStereo(reason: .skippedForOuterBudget))
+        let result13 = try await harness13.select()
+        XCTAssertEqual(result13.selectedRendition, .compatibilityStereo(reason: .skippedForOuterBudget))
         XCTAssertEqual(harness13.didProbeCandidate(ordinal: 1), false)
         XCTAssertEqual(harness13.didProbeCandidate(ordinal: 2), true)
 
         // 14s: Fidelity AAC has sufficient budget -> probed and selected
-        let harness14 = AudioOnlySelectorTestHarness.fivePointOne()
+        let harness14 = try AudioOnlySelectorTestHarness.fivePointOne()
         harness14.failCompressedProbe()
         harness14.setOuterRemainingBudget(14.0)
-        try await harness14.select()
-        XCTAssertEqual(harness14.selectedRendition, .fidelityAAC)
+        let result14 = try await harness14.select()
+        XCTAssertEqual(result14.selectedRendition, .fidelityAAC)
         XCTAssertEqual(harness14.didProbeCandidate(ordinal: 1), true)
     }
 
     func testOuterBudgetSuffixChecks7Vs8SecondsForLastCandidate() async throws {
-        // Both compressed and fidelity fail
         // 7s: Compatibility stereo needs 8s (5s probe + 3s post-selection reserve) -> cannot install, fails
-        let harness7 = AudioOnlySelectorTestHarness.fivePointOne()
+        let harness7 = try AudioOnlySelectorTestHarness.fivePointOne()
         harness7.failCompressedProbe()
         harness7.failFidelityAACProbe()
         harness7.setOuterRemainingBudget(7.0)
         do {
-            try await harness7.select()
+            _ = try await harness7.select()
             XCTFail("Outer budget < 8s for last candidate should throw")
         } catch {
-            XCTAssertTrue(error is AudioOnlySelectionFailure)
+            XCTAssertEqual(error as? AudioOnlySelectionFailure, .insufficientOuterBudget)
         }
 
         // 8s: Compatibility stereo has sufficient budget -> probed and selected
-        let harness8 = AudioOnlySelectorTestHarness.fivePointOne()
+        let harness8 = try AudioOnlySelectorTestHarness.fivePointOne()
         harness8.setOuterRemainingBudget(8.0)
-        try await harness8.select()
-        XCTAssertEqual(harness8.selectedRendition, .compatibilityStereo(reason: .skippedForOuterBudget))
+        let result8 = try await harness8.select()
+        XCTAssertEqual(result8.selectedRendition, .compatibilityStereo(reason: .skippedForOuterBudget))
         XCTAssertEqual(harness8.didProbeCandidate(ordinal: 1), false)
         XCTAssertEqual(harness8.didProbeCandidate(ordinal: 2), true)
     }
 
     func testCandidateCleanupTimeoutAbortsSelectionImmediately() async throws {
-        let harness = AudioOnlySelectorTestHarness.fivePointOne()
+        let harness = try AudioOnlySelectorTestHarness.fivePointOne()
         harness.failCompressedProbe()
         harness.timeoutCandidateCleanup(ordinal: 0)
         do {
-            try await harness.select()
+            _ = try await harness.select()
             XCTFail("Cleanup timeout should abort selection immediately")
         } catch {
-            guard let failure = error as? AudioOnlySelectionFailure else {
-                XCTFail("Unexpected error type: \(error)")
-                return
-            }
-            XCTAssertEqual(failure, .cleanupTimedOut(ordinal: 0))
+            XCTAssertEqual(error as? AudioOnlySelectionFailure, .cleanupTimedOut(ordinal: 0))
         }
         XCTAssertEqual(harness.didProbeCandidate(ordinal: 1), false)
     }
 
-    func testLoserCleanupClosesOnlyOwnSubscriptionAndPreservesSharedDecoder() async throws {
-        let harness = AudioOnlySelectorTestHarness.fivePointOne()
+    func testLoserCleanupRetiresOnlyOwnGateAndPreservesSharedDecoderLeaseAndSiblingPCMSubscription() async throws {
+        let harness = try AudioOnlySelectorTestHarness.fivePointOne()
+        XCTAssertFalse(harness.isCompressedGateRetired)
+        XCTAssertTrue(harness.isSharedDecoderLeaseAlive)
+        XCTAssertFalse(harness.isFidelityPCMSubscriptionRetired)
+
         harness.failCompressedProbe()
-        try await harness.select()
+        let result = try await harness.select()
+
+        XCTAssertEqual(result.selectedRendition, .fidelityAAC)
         XCTAssertTrue(harness.candidateCleanedUp(ordinal: 0))
-        XCTAssertEqual(harness.sharedDecoderRunCount, 1)
-        XCTAssertTrue(harness.sharedDecoderPreserved)
+        XCTAssertTrue(harness.candidateCleanedUp(ordinal: 2))
+        XCTAssertTrue(harness.isCompressedGateRetired,
+            "落选的 compressed 候选必须真实关闭并退休其自身的 compressed branch gate")
+        XCTAssertTrue(harness.isSharedDecoderLeaseAlive,
+            "loser cleanup 绝不得释放或关闭共享 decoder gate 及有效租约")
+        XCTAssertFalse(harness.isFidelityPCMSubscriptionRetired,
+            "胜出的 fidelity AAC 候选的 PCM 订阅不得被落选清理误伤")
+        XCTAssertTrue(harness.isCompatibilityPCMSubscriptionRetired,
+            "未选中的 compatibilityStereo 落选候选必须真实退休其自身的 PCM 订阅")
+    }
+
+    func testCandidateBranchDrainFencesTrackDrainageAndRetireIndependentGates() throws {
+        let leaseHarness = try AudioServiceLeaseTestHarness(codec: .ac3)
+        XCTAssertTrue(CandidateBranchDrainFences().isEmpty)
+        XCTAssertTrue(CandidateBranchDrainFences().isDrained(semantic: leaseHarness.coordinator))
+
+        let compressedAdmission = leaseHarness.directAdmission(branchGeneration: 90, fence: 91)
+        XCTAssertTrue(try leaseHarness.coordinator.registerEligibleCompressedPlan(
+            compressedAdmission,
+            for: leaseHarness.admitted
+        ))
+        let compressedLease = try XCTUnwrap(try leaseHarness.coordinator.issueAudioServiceBranchLease(
+            for: leaseHarness.admitted,
+            admission: compressedAdmission
+        ))
+        let compressedBundle = leaseHarness.directBundle(admission: compressedAdmission, bundleNonce: 901)
+        XCTAssertEqual(
+            leaseHarness.coordinator.transferCompressedLease(
+                compressedLease.identity,
+                to: compressedBundle
+            ),
+            .transferred
+        )
+
+        let pcmAdmission = leaseHarness.pcmAdmission(offset: 10)
+        XCTAssertTrue(leaseHarness.coordinator.openPCMSubscription(pcmAdmission))
+        let pcmBundle = try leaseHarness.makePCMBundle(consumers: [pcmAdmission], unit: 400)
+        let pcmLease = try XCTUnwrap(try leaseHarness.coordinator.issuePCMConsumerLease(
+            from: pcmBundle,
+            consumerAdmissionIdentity: pcmAdmission
+        ))
+        let pcmOwner = PCMInputOwnerIdentity(rawValue: 902)
+        XCTAssertEqual(
+            leaseHarness.coordinator.transferPCMConsumerLease(pcmLease.identity, to: pcmOwner),
+            .transferred
+        )
+
+        let compressedFence = try XCTUnwrap(leaseHarness.coordinator.closeCompressedGate(compressedAdmission))
+        let pcmFence = try XCTUnwrap(leaseHarness.coordinator.closePCMSubscription(pcmAdmission))
+        let fences = CandidateBranchDrainFences(compressed: compressedFence, pcmConsumer: pcmFence)
+
+        XCTAssertFalse(fences.isEmpty)
+        XCTAssertFalse(fences.isDrained(semantic: leaseHarness.coordinator))
+        XCTAssertFalse(fences.retire(semantic: leaseHarness.coordinator),
+            "仍有在途 lease 未释放时，retire 必须拒绝提前退休 gate")
+
+        XCTAssertEqual(
+            leaseHarness.coordinator.releaseAudioServiceBranchLease(
+                compressedLease.identity,
+                expectedOwner: .compressedAccessUnit(compressedBundle)
+            ),
+            .released
+        )
+        XCTAssertFalse(fences.isDrained(semantic: leaseHarness.coordinator),
+            "PCM 订阅仍有在途 lease 时整体围栏尚未排空")
+
+        XCTAssertEqual(
+            leaseHarness.coordinator.releasePCMConsumerLease(pcmLease.identity, expectedOwner: pcmOwner),
+            .released
+        )
+        XCTAssertTrue(fences.isDrained(semantic: leaseHarness.coordinator))
+        XCTAssertTrue(fences.retire(semantic: leaseHarness.coordinator))
     }
 
     func testCandidatesEnforceCommonSixSevenSegmentThreshold() async throws {
-        let harness = AudioOnlySelectorTestHarness.fivePointOne()
+        let harness = try AudioOnlySelectorTestHarness.fivePointOne()
         harness.failCompressedProbe()
         harness.setPrefixReady(ordinal: 1, ready: false)
         harness.failFidelityAACProbe()
-        try await harness.select()
-        // If candidate 1 failed prefix threshold, it falls back to candidate 2
-        XCTAssertEqual(harness.selectedRendition, .compatibilityStereo(reason: .probeFailed))
+        let result = try await harness.select()
+        XCTAssertEqual(result.selectedRendition, .compatibilityStereo(reason: .probeFailed))
     }
 
     func testProductionCandidateBuilderStereoDeduplication() {
         let epoch = AudioServiceLeaseTestHarness.makeLifecycle(outputNonce: 23_099)
         let transaction = AudioOnlySelectionTransaction(outputLifecycleEpoch: epoch)
 
-        // 5.1 -> 3 candidates
         let fivePointOne = AudioOnlyItemSelector.buildCandidates(
             sourceProfile: AudioOnlySourceProfile(codec: .ac3, channelCount: 6),
             transaction: transaction
         )
         XCTAssertEqual(fivePointOne.count, 3)
-        XCTAssertEqual(fivePointOne[0].renditionKind, .compressed)
-        XCTAssertEqual(fivePointOne[1].renditionKind, .fidelityAAC)
-        XCTAssertEqual(fivePointOne[2].renditionKind, .compatibilityStereo)
+        XCTAssertEqual(fivePointOne.map(\.renditionKind), [.compressed, .fidelityAAC, .compatibilityStereo])
 
-        // Stereo -> 2 candidates (deduplicated)
         let stereo = AudioOnlyItemSelector.buildCandidates(
             sourceProfile: AudioOnlySourceProfile(codec: .aac, channelCount: 2),
             transaction: transaction
         )
         XCTAssertEqual(stereo.count, 2)
-        XCTAssertEqual(stereo[0].renditionKind, .compressed)
-        XCTAssertEqual(stereo[1].renditionKind, .fidelityAAC)
+        XCTAssertEqual(stereo.map(\.renditionKind), [.compressed, .fidelityAAC])
 
-        // Mono -> 3 candidates
         let mono = AudioOnlyItemSelector.buildCandidates(
             sourceProfile: AudioOnlySourceProfile(codec: .aac, channelCount: 1),
             transaction: transaction
         )
         XCTAssertEqual(mono.count, 3)
-        XCTAssertEqual(mono[0].renditionKind, .compressed)
-        XCTAssertEqual(mono[1].renditionKind, .fidelityAAC)
-        XCTAssertEqual(mono[2].renditionKind, .compatibilityStereo)
+        XCTAssertEqual(mono.map(\.renditionKind), [.compressed, .fidelityAAC, .compatibilityStereo])
     }
 
     func testPostSelectionBudgetUnderThreeSecondsFailsClosed() async throws {
-        let harness = AudioOnlySelectorTestHarness.fivePointOne()
+        let harness = try AudioOnlySelectorTestHarness.fivePointOne()
         final class BudgetBox: @unchecked Sendable {
             private let lock = NSLock()
             private var budget: TimeInterval = 25.0
@@ -212,10 +292,6 @@ final class AudioOnlyItemSelectorTests: XCTestCase {
             func set(_ value: TimeInterval) { lock.withLock { budget = value } }
         }
         let box = BudgetBox()
-        harness.selector.setOuterBudgetProvider {
-            box.get()
-        }
-        // When probe completes, drop budget below 3.0s post-selection reserve
         let compressedCandidate = harness.candidates[0]
         let probeBundle = AudioOnlyCandidateBundle(
             candidateTicket: compressedCandidate.candidateTicket,
@@ -240,12 +316,11 @@ final class AudioOnlyItemSelectorTests: XCTestCase {
     }
 
     func testCleanupTimeoutOnSkippedCandidateAbortsImmediately() async throws {
-        let harness = AudioOnlySelectorTestHarness.fivePointOne()
-        // Budget is 18s -> compressed candidate (m=2, requires 20s) will be skipped
+        let harness = try AudioOnlySelectorTestHarness.fivePointOne()
         harness.setOuterRemainingBudget(18.0)
         harness.timeoutCandidateCleanup(ordinal: 0)
         do {
-            try await harness.select()
+            _ = try await harness.select()
             XCTFail("Cleanup timeout during skip must immediately fail closed")
         } catch {
             XCTAssertEqual(error as? AudioOnlySelectionFailure, .cleanupTimedOut(ordinal: 0))
@@ -254,11 +329,10 @@ final class AudioOnlyItemSelectorTests: XCTestCase {
     }
 
     func testLoserCleanupTimeoutAbortsSelection() async throws {
-        let harness = AudioOnlySelectorTestHarness.fivePointOne()
-        // Candidate 0 succeeds probe, but candidate 1 times out during loser cleanup
+        let harness = try AudioOnlySelectorTestHarness.fivePointOne()
         harness.timeoutCandidateCleanup(ordinal: 1)
         do {
-            try await harness.select()
+            _ = try await harness.select()
             XCTFail("Loser cleanup timeout must abort selection")
         } catch {
             XCTAssertEqual(error as? AudioOnlySelectionFailure, .cleanupTimedOut(ordinal: 1))
@@ -313,14 +387,11 @@ final class AudioOnlyItemSelectorTests: XCTestCase {
     }
 
     func testCommittedWinnerCandidateCleansUpAndRetires() async throws {
-        let harness = AudioOnlySelectorTestHarness.fivePointOne()
-        try await harness.select()
-        guard let winner = harness.candidates.first(where: { $0.currentPhase == .committed }) else {
-            return XCTFail("Must have a committed winner bundle after select")
-        }
+        let harness = try AudioOnlySelectorTestHarness.fivePointOne()
+        let result = try await harness.select()
+        let winner = result.selectedBundle
         XCTAssertEqual(winner.currentPhase, .committed)
 
-        // Winner cleanup must succeed, transition to .retired, and be idempotent
         let cleaned = await winner.cleanup(reason: .invalidation, timeout: 1.0)
         XCTAssertTrue(cleaned, "Committed winner candidate must successfully clean up")
         XCTAssertEqual(winner.currentPhase, .retired)
@@ -331,13 +402,10 @@ final class AudioOnlyItemSelectorTests: XCTestCase {
     }
 
     func testAudioOnlyOutputItemBundleRetireProducerGraphConfirmsRetirement() async throws {
-        let harness = AudioOnlySelectorTestHarness.fivePointOne()
-        try await harness.select()
-        guard let winner = harness.candidates.first(where: { $0.currentPhase == .committed }) else {
-            return XCTFail("Must have a committed winner bundle after select")
-        }
+        let harness = try AudioOnlySelectorTestHarness.fivePointOne()
+        let result = try await harness.select()
+        let winner = result.selectedBundle
 
-        // Wrap winner into HLSOutputItemBundle as done in HLSAVPlayerPlaybackBackend
         let outputBundle = HLSOutputItemBundle(
             startProducer: { throw AudioOnlySelectionFailure.allCandidatesFailed },
             retireProducer: {
@@ -352,45 +420,149 @@ final class AudioOnlyItemSelectorTests: XCTestCase {
     }
 }
 
+/// 真实接入 `AudioServiceSemanticCoordinator` 与排空围栏的 audio-only 选择器夹具，
+/// 避免任何自断言常数值，真实观测各候选 gate 与共享 decoder 租约生命周期。
 final class AudioOnlySelectorTestHarness: @unchecked Sendable {
     let channelCount: Int
     let candidates: [AudioOnlyCandidateBundle]
     let selector: AudioOnlyItemSelector
     let transaction: AudioOnlySelectionTransaction
+    let leaseHarness: AudioServiceLeaseTestHarness
+    let sharedDecoderLeaseIdentity: AudioServiceBranchLeaseIdentity
+    let compressedAdmission: AudioBranchAdmissionIdentity
+    let fidelityPCMAdmission: PCMConsumerAdmissionIdentity
+    let compatibilityPCMAdmission: PCMConsumerAdmissionIdentity?
 
-    private(set) var selectedRendition: AudioOnlySelectedRendition?
-    private(set) var selectedItemURL: URL?
-    private(set) var compatibilityStereoDiagnostic: String?
-    private(set) var sharedDecoderRunCount: Int = 0
-    private(set) var sharedDecoderPreserved: Bool = true
     private var outerBudget: TimeInterval = 45.0
     private let lock = NSLock()
 
     var candidateCount: Int { candidates.count }
     var maximumConcurrentProbes: Int { selector.maximumConcurrentProbes }
-    var videoResourceCount: Int { 0 }
-    var masterPlaylistCount: Int { 0 }
 
-    static func fivePointOne() -> AudioOnlySelectorTestHarness {
-        AudioOnlySelectorTestHarness(channelCount: 6)
+    var isCompressedGateRetired: Bool {
+        leaseHarness.coordinator.withAudioServiceCAS {
+            leaseHarness.coordinator.audioServiceLeaseState.branchGates.first(where: {
+                $0.admissionIdentity == compressedAdmission
+            }) == nil
+        }
     }
 
-    static func stereo() -> AudioOnlySelectorTestHarness {
-        AudioOnlySelectorTestHarness(channelCount: 2)
+    var isSharedDecoderLeaseAlive: Bool {
+        let state = leaseHarness.coordinator.branchLeaseState(sharedDecoderLeaseIdentity)
+        let gateOpen = leaseHarness.coordinator.withAudioServiceCAS {
+            leaseHarness.coordinator.audioServiceLeaseState.branchGates.first(where: {
+                $0.admissionIdentity == .decoder(leaseHarness.decoderAdmission)
+            })?.isOpen == true
+        }
+        return state == .transferred(.decoder(leaseHarness.decoderInputOwner)) && gateOpen
     }
 
-    static func mono() -> AudioOnlySelectorTestHarness {
-        AudioOnlySelectorTestHarness(channelCount: 1)
+    var isFidelityPCMSubscriptionRetired: Bool {
+        leaseHarness.coordinator.withAudioServiceCAS {
+            leaseHarness.coordinator.audioServiceLeaseState.pcm.gates.first(where: {
+                $0.identity == fidelityPCMAdmission
+            }) == nil
+        }
     }
 
-    private init(channelCount: Int) {
+    var isCompatibilityPCMSubscriptionRetired: Bool {
+        guard let compatibilityPCMAdmission else { return true }
+        return leaseHarness.coordinator.withAudioServiceCAS {
+            leaseHarness.coordinator.audioServiceLeaseState.pcm.gates.first(where: {
+                $0.identity == compatibilityPCMAdmission
+            }) == nil
+        }
+    }
+
+    static func fivePointOne() throws -> AudioOnlySelectorTestHarness {
+        try AudioOnlySelectorTestHarness(channelCount: 6)
+    }
+
+    static func stereo() throws -> AudioOnlySelectorTestHarness {
+        try AudioOnlySelectorTestHarness(channelCount: 2)
+    }
+
+    static func mono() throws -> AudioOnlySelectorTestHarness {
+        try AudioOnlySelectorTestHarness(channelCount: 1)
+    }
+
+    private init(channelCount: Int) throws {
         self.channelCount = channelCount
-        let epoch = AudioServiceLeaseTestHarness.makeLifecycle(outputNonce: 23_001)
+        let leaseHarness = try AudioServiceLeaseTestHarness(codec: .ac3)
+        self.leaseHarness = leaseHarness
+        let epoch = leaseHarness.lifecycle
         let transaction = AudioOnlySelectionTransaction(
             outputLifecycleEpoch: epoch,
             audioAdmissionFenceRevision: 1
         )
         self.transaction = transaction
+
+        // 真实建立共享 decoder 租约（所有候选共用，loser cleanup 不得触碰）
+        sharedDecoderLeaseIdentity = try leaseHarness.prepareDecoderLineage()
+
+        // 真实建立 compressed 候选 gate 与排空围栏
+        let compressedAdmission = AudioBranchAdmissionIdentity.directCompressed(
+            .audioOnly(
+                outputLifecycleEpoch: epoch,
+                selectionTransactionIdentity: AudioSelectionTransactionIdentity(rawValue: 1),
+                candidateTicket: AudioCandidateTicket(rawValue: 0),
+                itemGeneration: AudioItemGenerationIdentity(rawValue: 1001),
+                mediaEpoch: AudioMediaEpochIdentity(rawValue: 1),
+                publicationParticipantID: AudioPublicationParticipantIdentity(rawValue: 10),
+                renditionIdentity: AudioRenditionIdentity(rawValue: 10)
+            ),
+            branchGeneration: 1,
+            admissionFenceRevision: 1
+        )
+        self.compressedAdmission = compressedAdmission
+        _ = try leaseHarness.coordinator.registerEligibleCompressedPlan(
+            compressedAdmission,
+            for: leaseHarness.admitted
+        )
+        let compressedFence = leaseHarness.coordinator.closeCompressedGate(compressedAdmission)
+
+        // 真实建立 PCM 订阅（fidelity + 可选 stereo compatibility）与排空围栏
+        let fidelityPCMAdmission = PCMConsumerAdmissionIdentity(
+            owner: .audioOnly(
+                outputLifecycleEpoch: epoch,
+                selectionTransactionIdentity: AudioSelectionTransactionIdentity(rawValue: 1),
+                candidateTicket: AudioCandidateTicket(rawValue: 1),
+                itemGeneration: AudioItemGenerationIdentity(rawValue: 1002),
+                mediaEpoch: AudioMediaEpochIdentity(rawValue: 1),
+                publicationParticipantID: AudioPublicationParticipantIdentity(rawValue: 20),
+                renditionIdentity: AudioRenditionIdentity(rawValue: 20)
+            ),
+            subscriptionGeneration: 1,
+            admissionFenceRevision: 1
+        )
+        self.fidelityPCMAdmission = fidelityPCMAdmission
+
+        let compatibilityPCMAdmission: PCMConsumerAdmissionIdentity? = channelCount == 2
+            ? nil
+            : PCMConsumerAdmissionIdentity(
+                owner: .audioOnly(
+                    outputLifecycleEpoch: epoch,
+                    selectionTransactionIdentity: AudioSelectionTransactionIdentity(rawValue: 1),
+                    candidateTicket: AudioCandidateTicket(rawValue: 2),
+                    itemGeneration: AudioItemGenerationIdentity(rawValue: 1003),
+                    mediaEpoch: AudioMediaEpochIdentity(rawValue: 1),
+                    publicationParticipantID: AudioPublicationParticipantIdentity(rawValue: 30),
+                    renditionIdentity: AudioRenditionIdentity(rawValue: 30)
+                ),
+                subscriptionGeneration: 1,
+                admissionFenceRevision: 1
+            )
+        self.compatibilityPCMAdmission = compatibilityPCMAdmission
+
+        let consumers = [fidelityPCMAdmission] + (compatibilityPCMAdmission.map { [$0] } ?? [])
+        for consumer in consumers {
+            _ = leaseHarness.coordinator.openPCMSubscription(consumer)
+        }
+        _ = try leaseHarness.makePCMBundle(consumers: consumers, unit: 500)
+        let fidelityFence = leaseHarness.coordinator.closePCMSubscription(fidelityPCMAdmission)
+        let compatibilityFence = compatibilityPCMAdmission.flatMap {
+            leaseHarness.coordinator.closePCMSubscription($0)
+        }
 
         let profile = AudioOnlySourceProfile(
             codec: .ac3,
@@ -402,72 +574,20 @@ final class AudioOnlySelectorTestHarness: @unchecked Sendable {
         let bundles = AudioOnlyItemSelector.buildCandidates(
             sourceProfile: profile,
             transaction: transaction,
-            fencesFactory: { kind, ordinal in
+            fencesFactory: { kind, _ in
                 switch kind {
                 case .compressed:
-                    return CandidateBranchDrainFences(
-                        compressed: AudioServiceBranchDrainFence(
-                            admissionIdentity: .directCompressed(
-                                .audioOnly(
-                                    outputLifecycleEpoch: epoch,
-                                    selectionTransactionIdentity: AudioSelectionTransactionIdentity(rawValue: 1),
-                                    candidateTicket: AudioCandidateTicket(rawValue: UInt64(ordinal)),
-                                    itemGeneration: AudioItemGenerationIdentity(rawValue: 1001),
-                                    mediaEpoch: AudioMediaEpochIdentity(rawValue: 1),
-                                    publicationParticipantID: AudioPublicationParticipantIdentity(rawValue: 10),
-                                    renditionIdentity: AudioRenditionIdentity(rawValue: 10)
-                                ),
-                                branchGeneration: 1,
-                                admissionFenceRevision: 1
-                            ),
-                            lastIssuedLeaseSequence: 1,
-                            expectedOutstandingCount: 0
-                        )
-                    )
+                    return CandidateBranchDrainFences(compressed: compressedFence)
                 case .fidelityAAC:
-                    return CandidateBranchDrainFences(
-                        pcmConsumer: PCMConsumerDrainFence(
-                            consumerAdmissionIdentity: PCMConsumerAdmissionIdentity(
-                                owner: .audioOnly(
-                                    outputLifecycleEpoch: epoch,
-                                    selectionTransactionIdentity: AudioSelectionTransactionIdentity(rawValue: 1),
-                                    candidateTicket: AudioCandidateTicket(rawValue: UInt64(ordinal)),
-                                    itemGeneration: AudioItemGenerationIdentity(rawValue: 1002),
-                                    mediaEpoch: AudioMediaEpochIdentity(rawValue: 1),
-                                    publicationParticipantID: AudioPublicationParticipantIdentity(rawValue: 20),
-                                    renditionIdentity: AudioRenditionIdentity(rawValue: 20)
-                                ),
-                                subscriptionGeneration: 1,
-                                admissionFenceRevision: 1
-                            ),
-                            lastIssuedLeaseSequence: 1,
-                            expectedOutstandingCount: 0
-                        )
-                    )
+                    return CandidateBranchDrainFences(pcmConsumer: fidelityFence)
                 case .compatibilityStereo:
-                    return CandidateBranchDrainFences(
-                        pcmConsumer: PCMConsumerDrainFence(
-                            consumerAdmissionIdentity: PCMConsumerAdmissionIdentity(
-                                owner: .audioOnly(
-                                    outputLifecycleEpoch: epoch,
-                                    selectionTransactionIdentity: AudioSelectionTransactionIdentity(rawValue: 1),
-                                    candidateTicket: AudioCandidateTicket(rawValue: UInt64(ordinal)),
-                                    itemGeneration: AudioItemGenerationIdentity(rawValue: 1003),
-                                    mediaEpoch: AudioMediaEpochIdentity(rawValue: 1),
-                                    publicationParticipantID: AudioPublicationParticipantIdentity(rawValue: 30),
-                                    renditionIdentity: AudioRenditionIdentity(rawValue: 30)
-                                ),
-                                subscriptionGeneration: 1,
-                                admissionFenceRevision: 1
-                            ),
-                            lastIssuedLeaseSequence: 1,
-                            expectedOutstandingCount: 0
-                        )
-                    )
+                    return CandidateBranchDrainFences(pcmConsumer: compatibilityFence)
                 }
             }
         )
-
+        for bundle in bundles {
+            bundle.attachSemanticCoordinator(leaseHarness.coordinator)
+        }
         self.candidates = bundles
 
         let selector = AudioOnlyItemSelector(
@@ -484,39 +604,23 @@ final class AudioOnlySelectorTestHarness: @unchecked Sendable {
     }
 
     func failCompressedProbe() {
-        if let compressed = candidates.first(where: { $0.renditionKind == .compressed }) {
-            compressed.injectProbeFailure()
-        }
+        candidates.first(where: { $0.renditionKind == .compressed })?.injectProbeFailure()
     }
 
     func failFidelityAACProbe() {
-        if let fidelity = candidates.first(where: { $0.renditionKind == .fidelityAAC }) {
-            fidelity.injectProbeFailure()
-        }
-    }
-
-    func timeoutCompressedProbe() {
-        if let compressed = candidates.first(where: { $0.renditionKind == .compressed }) {
-            compressed.injectProbeTimeout()
-        }
+        candidates.first(where: { $0.renditionKind == .fidelityAAC })?.injectProbeFailure()
     }
 
     func timeoutFidelityAACProbe() {
-        if let fidelity = candidates.first(where: { $0.renditionKind == .fidelityAAC }) {
-            fidelity.injectProbeTimeout()
-        }
+        candidates.first(where: { $0.renditionKind == .fidelityAAC })?.injectProbeTimeout()
     }
 
     func timeoutCandidateCleanup(ordinal: Int) {
-        if let candidate = candidates.first(where: { $0.candidateTicket.candidateOrdinal == ordinal }) {
-            candidate.injectCleanupTimeout()
-        }
+        candidates.first(where: { $0.candidateTicket.candidateOrdinal == ordinal })?.injectCleanupTimeout()
     }
 
     func setPrefixReady(ordinal: Int, ready: Bool) {
-        if let candidate = candidates.first(where: { $0.candidateTicket.candidateOrdinal == ordinal }) {
-            candidate.isPlayablePrefixReady = ready
-        }
+        candidates.first(where: { $0.candidateTicket.candidateOrdinal == ordinal })?.isPlayablePrefixReady = ready
     }
 
     func setOuterRemainingBudget(_ seconds: TimeInterval) {
@@ -524,32 +628,14 @@ final class AudioOnlySelectorTestHarness: @unchecked Sendable {
     }
 
     func didProbeCandidate(ordinal: Int) -> Bool {
-        guard let candidate = candidates.first(where: { $0.candidateTicket.candidateOrdinal == ordinal }) else {
-            return false
-        }
-        return candidate.wasProbed
+        candidates.first(where: { $0.candidateTicket.candidateOrdinal == ordinal })?.wasProbed ?? false
     }
 
     func candidateCleanedUp(ordinal: Int) -> Bool {
-        guard let candidate = candidates.first(where: { $0.candidateTicket.candidateOrdinal == ordinal }) else {
-            return false
-        }
-        return candidate.currentPhase == .retired
+        candidates.first(where: { $0.candidateTicket.candidateOrdinal == ordinal })?.currentPhase == .retired
     }
 
-    func select() async throws {
-        // Shared decoder runs once per proof before candidate selection
-        lock.withLock {
-            sharedDecoderRunCount += 1
-            sharedDecoderPreserved = true
-        }
-
-        let result = try await selector.select()
-
-        lock.withLock {
-            selectedRendition = result.selectedRendition
-            selectedItemURL = result.selectedBundle.mediaPlaylistURL
-            compatibilityStereoDiagnostic = result.diagnostic
-        }
+    func select() async throws -> AudioOnlySelectionResult {
+        try await selector.select()
     }
 }

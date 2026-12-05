@@ -18,7 +18,7 @@ class TVOS27DeploymentTests(unittest.TestCase):
         tv_targets = {'VPlayerCore','VPlayerPlayback','VPlayer','VPlayerTests',
             'VPlayerReleaseBoundaryTests','VPlayerUITests','VPlayerHLSAcceptanceTests'}
         ios_targets = {'VPlayerCoreiOS','VPlayerPlaybackiOS','VPlayeriOS','VPlayeriOSTests','VPlayeriOSUITests','VPlayeriOSBenchmarks'}
-        mac_targets = {"VPlayerCoreMacOS", "VPlayerPlaybackMacOS", "VPlayerMacOS", "VPlayerMacOSTests", "VPlayerMacOSUITests", "VPlayerMacOSHeadlessTests"}
+        mac_targets = {"VPlayerCoreMacOS", "VPlayerPlaybackMacOS", "VPlayerMacOS", "VPlayerMacOSTests", "VPlayerMacOSUITests", "VPlayerMacOSHeadlessTests", "VPlayerMacOSE2ETests"}
         self.assertEqual(set(targets), tv_targets | ios_targets | mac_targets)
         self.assertEqual(len(floors),len(targets)+3)
         for name in tv_targets:
@@ -57,9 +57,9 @@ class TVOS27DeploymentTests(unittest.TestCase):
         configured = re.findall(r'MARKETING_VERSION: "([0-9.]+)"', spec)
         generated = re.findall(r'MARKETING_VERSION = ([0-9.]+);', project)
         self.assertEqual(len(configured), 9)
-        self.assertEqual(set(configured), {'2.1.3'})
+        self.assertEqual(set(configured), {'2.1.4'})
         self.assertEqual(len(generated), 18)
-        self.assertEqual(set(generated), {'2.1.3'})
+        self.assertEqual(set(generated), {'2.1.4'})
 
     def test_standalone_builds_use_same_floor(self):
         for name in ('Scripts/build-metal-libraries.sh', 'Scripts/test-release-startup.sh'):

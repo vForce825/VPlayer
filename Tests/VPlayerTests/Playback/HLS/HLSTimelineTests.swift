@@ -739,7 +739,7 @@ final class HLSTimelineTests: XCTestCase {
         return URL(fileURLWithPath: path)
     }
 
-    func testReal4KDemuxAndTimelineOrigin() throws {
+    func testReal4KDemuxAndTimelineOrigin() async throws {
         // Fail at the first bad AU instead of producing tens of thousands of diagnostics.
         func require(_ condition: Bool, _ message: @autoclosure () -> String) throws {
             guard condition else {
@@ -749,18 +749,27 @@ final class HLSTimelineTests: XCTestCase {
             }
         }
         let fixtureURL = try timelineFixtureURL()
-        let server: LoopbackHTTPFixtureServer?
+        let server: NativeHLSHTTPFixture?
         if fixtureURL.isFileURL {
-            server = try LoopbackHTTPFixtureServer(fileURL: fixtureURL)
+            server = try NativeHLSHTTPFixture(fileURL: fixtureURL)
         } else {
             server = nil
         }
-        defer { server?.stop() }
         let recorder = DemuxEventRecorder()
         let demuxer = FFmpegDemuxer()
-        try demuxer.start(url: server?.sourceURL ?? fixtureURL, sink: recorder.record)
-        defer { demuxer.cancel() }
-        let events = recorder.waitForTerminal(timeout: 10)
+        var demuxError: (any Error)?
+        let events: [DemuxEvent]
+        do {
+            try demuxer.start(url: server?.url("/fixture.ts") ?? fixtureURL, sink: recorder.record)
+            events = recorder.waitForTerminal(timeout: 10)
+            demuxer.cancel()
+        } catch {
+            demuxer.cancel()
+            demuxError = error
+            events = []
+        }
+        if let server { await server.close() }
+        if let demuxError { throw demuxError }
         try require(events.contains { if case .endOfStream = $0 { true } else { false } },
                     "The full 15-minute fixture must reach EOF, not merely yield a playable prefix")
         let tracks = try XCTUnwrap(events.compactMap { event -> DemuxTrackSet? in
@@ -946,17 +955,16 @@ final class HLSTimelineTests: XCTestCase {
 
     func testReal4KProductionMediaGraph() async throws {
         let fixtureURL = try timelineFixtureURL()
-        let server: LoopbackHTTPFixtureServer?
+        let server: NativeHLSHTTPFixture?
         if fixtureURL.isFileURL {
-            server = try LoopbackHTTPFixtureServer(fileURL: fixtureURL)
+            server = try NativeHLSHTTPFixture(fileURL: fixtureURL)
         } else {
             server = nil
         }
-        defer { server?.stop() }
         let lifecycle = AudioServiceLeaseTestHarness.makeLifecycle(outputNonce: 99_001)
         let authority = try SystemHLSMediaGraphAuthority(lifecycle: lifecycle)
         let assembler = HLSMediaGraphAssembler(
-            sourceURL: server?.sourceURL ?? fixtureURL,
+            sourceURL: server?.url("/fixture.ts") ?? fixtureURL,
             applicationLedger: HLSDeliveryApplicationChargeLedger(),
             graph: SystemHLSDeliveryGraph(authority: authority))
         do {
@@ -967,70 +975,7 @@ final class HLSTimelineTests: XCTestCase {
             XCTFail("4K production graph failed: \(authority.failureDescriptionForDiagnostics ?? String(reflecting: error))")
         }
         _ = await assembler.retireAndAwaitReceipt()
-    }
-}
-
-private final class LoopbackHTTPFixtureServer: @unchecked Sendable {
-    private let listener: NWListener
-    private let queue = DispatchQueue(label: "org.vplayer.tests.timeline-loopback")
-    private let payload: Data
-    let sourceURL: URL
-
-    init(fileURL: URL) throws {
-        payload = try Data(contentsOf: fileURL)
-        let parameters = NWParameters.tcp
-        parameters.allowLocalEndpointReuse = true
-        parameters.requiredLocalEndpoint = .hostPort(
-            host: .ipv4(IPv4Address("127.0.0.1")!),
-            port: .any
-        )
-        listener = try NWListener(using: parameters, on: .any)
-
-        let ready = DispatchSemaphore(value: 0)
-        listener.stateUpdateHandler = { state in
-            switch state {
-            case .ready, .failed, .cancelled:
-                ready.signal()
-            default:
-                break
-            }
-        }
-        let bytes = payload
-        listener.newConnectionHandler = { connection in
-            connection.start(queue: DispatchQueue.global(qos: .userInitiated))
-            connection.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1_024) {
-                _, _, _, _ in
-                let header = Data((
-                    "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\n" +
-                    "Content-Length: \(bytes.count)\r\nConnection: close\r\n\r\n"
-                ).utf8)
-                connection.send(content: header, completion: .contentProcessed { error in
-                    guard error == nil else {
-                        connection.cancel()
-                        return
-                    }
-                    connection.send(content: bytes, isComplete: true, completion: .contentProcessed { _ in
-                        connection.cancel()
-                    })
-                })
-            }
-        }
-        listener.start(queue: queue)
-        guard ready.wait(timeout: .now() + 5) == .success,
-              let port = listener.port,
-              let url = URL(string: "http://127.0.0.1:\(port.rawValue)/fixture.ts") else {
-            listener.cancel()
-            throw NSError(
-                domain: "LoopbackHTTPFixtureServer",
-                code: 1,
-                userInfo: [NSLocalizedDescriptionKey: "Loopback HTTP server failed to start"]
-            )
-        }
-        sourceURL = url
-    }
-
-    func stop() {
-        listener.cancel()
+        if let server { await server.close() }
     }
 }
 

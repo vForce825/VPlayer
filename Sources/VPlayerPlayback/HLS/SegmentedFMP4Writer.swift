@@ -2342,6 +2342,10 @@ final class SegmentedFMP4Writer: SegmentedFMP4SystemCallbackSink, @unchecked Sen
             nativeInputAliasObserver = observer
         }
     }
+
+    var isFinishRequestedForTesting: Bool {
+        withLane { finishRequested }
+    }
 #endif
     private let relay: SegmentReportRelay
     private let lane: DispatchQueue

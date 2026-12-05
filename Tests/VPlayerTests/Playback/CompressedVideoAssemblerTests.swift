@@ -8,7 +8,18 @@ import Foundation
 import XCTest
 @testable import VPlayerPlayback
 
-final class CompressedVideoAssemblerTests: XCTestCase {
+final class CompressedVideoAssemblerTests: XCTestCase, VideoAssemblerTestSupport {
+    // 灰色合成帧的 Main 10 参数集；SPS 使用兼容曲线，HLG 由解复用器解析 SEI 得到。
+    private let compatibilityParameterSets = [
+            Data([0x40, 0x01, 0x0C, 0x01, 0xFF, 0xFF, 0x02, 0x20, 0x00, 0x00, 0x03, 0x00,
+                  0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x1E, 0x95, 0x98, 0x09]),
+            Data([0x42, 0x01, 0x01, 0x02, 0x20, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00,
+                  0x03, 0x00, 0x00, 0x03, 0x00, 0x1E, 0xA0, 0x10, 0x20, 0x49, 0x36, 0x59,
+                  0x59, 0xA4, 0x93, 0x2B, 0xC0, 0x5A, 0x84, 0x87, 0x04, 0x82, 0x00, 0x00,
+                  0x03, 0x00, 0x02, 0x00, 0x00, 0x03, 0x00, 0x32, 0x10]),
+            Data([0x44, 0x01, 0xC1, 0x72, 0xB4, 0x22, 0x40]),
+    ]
+
     func testFractional5994FPSParserPTSReachFinalSampleTimingWithoutTimelineStretch() throws {
         let generation = MediaGeneration(rawValue: 1)
         let duration = CMTime(value: 1_001, timescale: 60_000)
@@ -60,17 +71,6 @@ final class CompressedVideoAssemblerTests: XCTestCase {
             XCTAssertFalse(frame.timingWasSynthesized)
         }
     }
-
-    // 灰色合成帧的 Main 10 参数集；SPS 使用兼容曲线，HLG 由解复用器解析 SEI 得到。
-    private let compatibilityParameterSets = [
-            Data([0x40, 0x01, 0x0C, 0x01, 0xFF, 0xFF, 0x02, 0x20, 0x00, 0x00, 0x03, 0x00,
-                  0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x1E, 0x95, 0x98, 0x09]),
-            Data([0x42, 0x01, 0x01, 0x02, 0x20, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00,
-                  0x03, 0x00, 0x00, 0x03, 0x00, 0x1E, 0xA0, 0x10, 0x20, 0x49, 0x36, 0x59,
-                  0x59, 0xA4, 0x93, 0x2B, 0xC0, 0x5A, 0x84, 0x87, 0x04, 0x82, 0x00, 0x00,
-                  0x03, 0x00, 0x02, 0x00, 0x00, 0x03, 0x00, 0x32, 0x10]),
-            Data([0x44, 0x01, 0xC1, 0x72, 0xB4, 0x22, 0x40]),
-    ]
 
     func testHEVCAssemblerPreservesEffectiveHLGMetadataFromDemuxForLegacyAndOwnedFormats() throws {
         let parameterSets = compatibilityParameterSets
@@ -368,14 +368,6 @@ final class CompressedVideoAssemblerTests: XCTestCase {
         XCTAssertEqual(ledger.chargedBytes, 0)
     }
 
-    func testAnnexBMeasurementAccountsForThreeByteStartCodeGrowth() throws {
-        let data = Data([0, 0, 1, 0x67, 0x42, 0, 0, 1, 0x68, 0xCE])
-        let envelope = try AnnexBScanner.measureLengthPrefixedOutput(data.span, codec: .h264)
-        XCTAssertEqual(envelope.lengthPrefixedBytes, 12)
-        XCTAssertEqual(envelope.parameterSetBytes, 4)
-        XCTAssertEqual(envelope.parameterSetCount, 2)
-    }
-
     func testHLSOwnedParameterSetsBuildH264AndHEVCFormatsWithLegacyFingerprint() throws {
         try assertHLSOwnedParameterSetsMatchLegacy(
             codec: .h264,
@@ -431,7 +423,7 @@ final class CompressedVideoAssemblerTests: XCTestCase {
         XCTAssertTrue(changedOwner.entries[1] === repeatedOwner.entries[1])
     }
 
-    #if DEBUG
+#if DEBUG
     func testSmallParameterDomainAdmitsCurrentAndCandidateWithoutSelfWaiting() throws {
         let ownership = HLSVideoCopyOwnership(
             maximumPayloadBytes: 64,
@@ -446,7 +438,9 @@ final class CompressedVideoAssemblerTests: XCTestCase {
                        "合法 current 与 candidate 的重叠必须在有限 aggregate 域内一次通过")
         XCTAssertEqual(ownership.parameterSetAdmissionWaitingCount, 0)
     }
+#endif
 
+#if DEBUG
     func testSmallParameterDomainWaitsForExternalOldSnapshotThenProgresses() throws {
         let ownership = HLSVideoCopyOwnership(
             maximumPayloadBytes: 64,
@@ -476,7 +470,7 @@ final class CompressedVideoAssemblerTests: XCTestCase {
         withExtendedLifetime(current) {}
         current = nil
     }
-    #endif
+#endif
 
     func testGenerationRebindDropsLateParserCallbackAndRebuildsAtNextPush() throws {
         let factory = ScriptedFFmpegParserFactory()
@@ -941,536 +935,6 @@ final class CompressedVideoAssemblerTests: XCTestCase {
         XCTAssertEqual(ledger.chargedBytes, 0)
     }
 
-    func testScannerHandlesH264HEVCZerosAndRejectsMalformedAndOversizedUnits() throws {
-        let h264 = Data([0, 0, 0, 0, 1, 0x67, 0x42, 0, 0, 1, 0x68, 0xCE, 0, 0])
-        let h264Result = try AnnexBScanner.scan(h264, codec: .h264)
-        XCTAssertEqual(h264Result.parameterSets, [Data([0x67, 0x42]), Data([0x68, 0xCE])])
-        XCTAssertEqual(h264Result.lengthPrefixedData, Data([
-            0, 0, 0, 2, 0x67, 0x42,
-            0, 0, 0, 2, 0x68, 0xCE,
-        ]))
-
-        let hevc = Data([
-            0, 0, 0, 1, 32 << 1, 1,
-            0, 0, 1, 33 << 1, 1,
-            0, 0, 0, 1, 34 << 1, 1,
-        ])
-        XCTAssertEqual(
-            try AnnexBScanner.scan(hevc, codec: .hevc).parameterSets.count,
-            3
-        )
-
-        for malformed in [
-            Data([0x65, 1]),
-            Data([0, 0, 1]),
-            Data([0, 0, 1, 0, 0, 1, 0x65]),
-        ] {
-            XCTAssertThrowsError(try AnnexBScanner.scan(malformed, codec: .h264)) { error in
-                XCTAssertEqual(error as? PlaybackCoreError, .videoDecode(AnnexBScanner.invalidDataErrorCode))
-            }
-        }
-        XCTAssertThrowsError(
-            try AnnexBScanner.scan(
-                Data(count: AnnexBScanner.maximumAccessUnitBytes + 1),
-                codec: .h264
-            )
-        )
-    }
-
-    func testScannerRejectsOneByteHEVCNALHeader() throws {
-        XCTAssertThrowsError(
-            try AnnexBScanner.scan(Data([0, 0, 0, 1, 0x40]), codec: .hevc)
-        ) { error in
-            XCTAssertEqual(
-                error as? PlaybackCoreError,
-                .videoDecode(AnnexBScanner.invalidDataErrorCode)
-            )
-        }
-    }
-
-    func testHEVCBuilderCreatesRealFormatAndReadySample() throws {
-        let description = try VideoFormatDescriptionBuilder.make(
-            codec: .hevc,
-            parameterSets: [
-                AssemblerTestFixtures.hevcVPS,
-                AssemblerTestFixtures.hevcSPS,
-                AssemblerTestFixtures.hevcPPS,
-            ]
-        )
-        XCTAssertEqual(
-            CMFormatDescriptionGetMediaSubType(description),
-            kCMVideoCodecType_HEVC
-        )
-        let scan = try AnnexBScanner.scan(
-            AssemblerTestFixtures.hevcAccessUnit(includeParameterSets: false),
-            codec: .hevc
-        )
-        let sample = try SampleBufferBuilder.makeVideo(
-            data: scan.lengthPrefixedData,
-            formatDescription: description,
-            presentationTimeStamp: CMTime(value: 1, timescale: 1),
-            decodeTimeStamp: .invalid,
-            duration: .invalid,
-            isRandomAccess: true
-        )
-        XCTAssertTrue(CMSampleBufferDataIsReady(sample))
-        XCTAssertEqual(try copiedSampleData(sample), scan.lengthPrefixedData)
-        XCTAssertEqual(CMSampleBufferGetFormatDescription(sample), description)
-    }
-
-    func testExactTimestampConversionPreservesNegativeAndAbsentAndRejectsNonIntegral() throws {
-        let timeBase = try XCTUnwrap(MediaRational(num: 1, den: 90_000))
-        XCTAssertThrowsError(
-            try exactTicks(
-                CMTime(value: Int64.min, timescale: 90_000),
-                timeBase: timeBase
-            )
-        ) { error in
-            XCTAssertEqual(
-                error as? PlaybackCoreError,
-                .videoDecode(CompressedVideoAssembler.invalidInputErrorCode)
-            )
-        }
-        let factory = ScriptedFFmpegParserFactory()
-        let tracks = try AssemblerTestFixtures.videoTracks()
-        let subject = try CompressedVideoAssembler(
-            trackSet: tracks,
-            generationProvider: { MediaGeneration(rawValue: 1) },
-            eventSink: { _ in },
-            parserFactory: factory,
-            formatState: AssemblyFormatState(trackSet: tracks)
-        )
-
-        try subject.push(AssemblerTestFixtures.videoPacket(
-            pts: CMTime(value: -1, timescale: 30),
-            dts: .invalid
-        ))
-        XCTAssertEqual(factory.handles[0].pushCount, 1)
-        XCTAssertThrowsError(try subject.push(AssemblerTestFixtures.videoPacket(
-            pts: CMTime(value: 1, timescale: 60_000),
-            dts: .invalid
-        ))) { error in
-            XCTAssertEqual(
-                error as? PlaybackCoreError,
-                .videoDecode(CompressedVideoAssembler.invalidInputErrorCode)
-            )
-        }
-        XCTAssertThrowsError(try subject.push(AssemblerTestFixtures.videoPacket(
-            pts: CMTime(value: Int64.min, timescale: 90_000),
-            dts: .invalid
-        ))) { error in
-            XCTAssertEqual(
-                error as? PlaybackCoreError,
-                .videoDecode(CompressedVideoAssembler.invalidInputErrorCode)
-            )
-        }
-        XCTAssertEqual(factory.handles[0].pushCount, 1)
-    }
-
-    func testLiveNativeParserCopiesSynchronousCallbacksAndRoundTripsTimestampPresence() throws {
-        let descriptor = try XCTUnwrap(AssemblerTestFixtures.videoTracks().video)
-        var received: [FFmpegParsedFrame] = []
-        let handle = try LiveFFmpegParserHandle(
-            configuration: FFmpegParserConfiguration(video: descriptor),
-            receiver: { received.append($0) }
-        )
-        var firstInput = AssemblerTestFixtures.h264ParserAccessUnit(
-            includeParameterSets: true,
-            nal: Data([0x65, 0x88, 0x84])
-        )
-        var secondInput = AssemblerTestFixtures.h264ParserAccessUnit(
-            includeParameterSets: false,
-            nal: Data([0x41, 0x9A, 0x22])
-        )
-
-        try handle.push(firstInput, pts: -90_000, dts: nil, duration: nil)
-        firstInput.resetBytes(in: firstInput.indices)
-        try handle.push(secondInput, pts: nil, dts: nil, duration: nil)
-        XCTAssertEqual(received.count, 1, "the second push must synchronously emit the first AU")
-        let copiedBeforeNativeReuse = try XCTUnwrap(received.first).withBorrowedBytes(copiedData)
-        secondInput.resetBytes(in: secondInput.indices)
-        try handle.drain()
-
-        XCTAssertEqual(received.count, 2)
-        XCTAssertEqual(received.map(\.pts), [-90_000, nil])
-        XCTAssertEqual(received.map(\.dts), [nil, nil])
-        let firstCopiedBytes = received[0].withBorrowedBytes(copiedData)
-        XCTAssertEqual(firstCopiedBytes, copiedBeforeNativeReuse)
-        XCTAssertFalse(firstCopiedBytes.allSatisfy { $0 == 0 })
-
-        let collisionHandle = try LiveFFmpegParserHandle(
-            configuration: FFmpegParserConfiguration(video: descriptor),
-            receiver: { _ in }
-        )
-        XCTAssertThrowsError(try collisionHandle.push(
-            AssemblerTestFixtures.h264ParserAccessUnit(
-                includeParameterSets: false,
-                nal: Data([0x41, 0x9B, 0x23])
-            ),
-            pts: Int64.min,
-            dts: nil,
-            duration: nil
-        )) { error in
-            XCTAssertEqual(
-                error as? PlaybackCoreError,
-                .videoDecode(LiveFFmpegParserHandle.malformedFrameErrorCode)
-            )
-        }
-    }
-
-    func testAdmittedNativeParserChargesBorrowedFrameBeforeCopyAndReleasesAtLastFrameAlias() throws {
-        let descriptor = try XCTUnwrap(AssemblerTestFixtures.videoTracks(
-            extradata: AssemblerTestFixtures.annexBParameterSets([
-                AssemblerTestFixtures.h264SPS,
-                AssemblerTestFixtures.h264PPS,
-            ])
-        ).video)
-        let ledger = HLSDeliveryApplicationChargeLedger()
-        let copyAdmission = FFmpegParserCopyAdmission(
-            capacity: 3,
-            maximumBytes: 4_096,
-            applicationLedger: ledger
-        )
-        let padding = Int(vp_ffmpeg_parser_input_padding_bytes())
-        let extraCharge = descriptor.extradata.count + padding
-            + HLSDataPlaneAdmission.applicationLeaseOverheadBytes
-        let rejectedLedger = HLSDeliveryApplicationChargeLedger()
-        let rejectedAdmission = FFmpegParserCopyAdmission(
-            capacity: 1,
-            maximumBytes: extraCharge - HLSDataPlaneAdmission.applicationLeaseOverheadBytes - 1,
-            applicationLedger: rejectedLedger
-        )
-        XCTAssertThrowsError(try LiveFFmpegParserHandle(
-            configuration: FFmpegParserConfiguration(video: descriptor),
-            copyAdmission: rejectedAdmission
-        ) { _ in }) { error in
-            XCTAssertEqual(error as? PlaybackCoreError,
-                           .videoDecode(LiveFFmpegParserHandle.malformedFrameErrorCode))
-        }
-        XCTAssertEqual(rejectedLedger.chargedBytes, 0,
-                       "永久放不下 extradata+padded tail 时必须在 native 分配前拒绝")
-        let first = AssemblerTestFixtures.h264ParserAccessUnit(
-            includeParameterSets: true, nal: Data([0x65, 0x88, 0x84])
-        )
-        let second = AssemblerTestFixtures.h264ParserAccessUnit(
-            includeParameterSets: false, nal: Data([0x41, 0x9A, 0x22])
-        )
-        var retained: [FFmpegParsedFrame] = []
-        let handle = try LiveFFmpegParserHandle(
-            configuration: FFmpegParserConfiguration(video: descriptor),
-            copyAdmission: copyAdmission
-        ) { frame in
-            let frameCharge = frame.withBorrowedBytes { $0.count }
-                + HLSDataPlaneAdmission.applicationLeaseOverheadBytes
-            XCTAssertEqual(
-                ledger.chargedBytes,
-                extraCharge + second.count + padding
-                    + HLSDataPlaneAdmission.applicationLeaseOverheadBytes + frameCharge,
-                "callback 进入时必须同时持有 extradata、native padded input 和 copied frame"
-            )
-            retained.append(frame)
-        }
-        try handle.push(first, pts: 90_000, dts: nil, duration: nil)
-        XCTAssertEqual(ledger.chargedBytes, extraCharge)
-        try handle.push(second, pts: 93_000, dts: nil, duration: nil)
-        XCTAssertEqual(retained.count, 1)
-        let retainedCharge = try XCTUnwrap(retained.first).withBorrowedBytes { $0.count }
-            + HLSDataPlaneAdmission.applicationLeaseOverheadBytes
-        XCTAssertEqual(ledger.chargedBytes, extraCharge + retainedCharge,
-                       "native push 返回后 padded input 必须已归还，frame reservation 仍在")
-        retained.removeAll()
-        XCTAssertEqual(ledger.chargedBytes, extraCharge,
-                       "最后 frame alias 释放后仅 native extradata 可留存")
-        handle.destroy()
-        XCTAssertEqual(ledger.chargedBytes, 0)
-    }
-
-    func testAdmittedNativeParserCopiesThreeSynchronousFramesFromOnePushAndDrain() throws {
-        let descriptor = try XCTUnwrap(AssemblerTestFixtures.videoTracks().video)
-        let ledger = HLSDeliveryApplicationChargeLedger()
-        let copyAdmission = FFmpegParserCopyAdmission(
-            capacity: 3,
-            maximumBytes: 16_384,
-            applicationLedger: ledger
-        )
-        var received: [Data] = []
-        let handle = try LiveFFmpegParserHandle(
-            configuration: FFmpegParserConfiguration(video: descriptor),
-            copyAdmission: copyAdmission
-        ) { frame in
-            received.append(frame.withBorrowedBytes(copiedData))
-        }
-        let first = AssemblerTestFixtures.h264ParserAccessUnit(
-            includeParameterSets: true, nal: Data([0x65, 0x88, 0x84])
-        )
-        let second = AssemblerTestFixtures.h264ParserAccessUnit(
-            includeParameterSets: false, nal: Data([0x41, 0x9A, 0x22])
-        )
-        let third = AssemblerTestFixtures.h264ParserAccessUnit(
-            includeParameterSets: false, nal: Data([0x41, 0x9B, 0x23])
-        )
-
-        try handle.push(first + second + third, pts: 90_000, dts: nil, duration: nil)
-        try handle.drain()
-
-        XCTAssertEqual(received.count, 3)
-        XCTAssertEqual(received.map(\.last), [0x84, 0x22, 0x23])
-        XCTAssertEqual(ledger.chargedBytes, 0,
-                       "同步 receiver 返回后，input 和每个 borrowed frame reservation 均须归还")
-    }
-
-    func testAdmittedNativeParserDefersReceiverDestroyUntilNativeReturnAndKeepsVideoBackingCharge() throws {
-        let descriptor = try XCTUnwrap(AssemblerTestFixtures.videoTracks(
-            extradata: AssemblerTestFixtures.annexBParameterSets([
-                AssemblerTestFixtures.h264SPS,
-                AssemblerTestFixtures.h264PPS,
-            ])
-        ).video)
-        let ledger = HLSDeliveryApplicationChargeLedger()
-        let copyAdmission = FFmpegParserCopyAdmission(
-            capacity: 4,
-            maximumBytes: 16_384,
-            applicationLedger: ledger
-        )
-        let first = AssemblerTestFixtures.h264ParserAccessUnit(
-            includeParameterSets: true, nal: Data([0x65, 0x88, 0x84])
-        )
-        let second = AssemblerTestFixtures.h264ParserAccessUnit(
-            includeParameterSets: false, nal: Data([0x41, 0x9A, 0x22])
-        )
-        let third = AssemblerTestFixtures.h264ParserAccessUnit(
-            includeParameterSets: false, nal: Data([0x41, 0x9B, 0x23])
-        )
-        var handle: LiveFFmpegParserHandle?
-        var retainedBacking: VideoAccessUnitBacking?
-        var callbackCount = 0
-        handle = try LiveFFmpegParserHandle(
-            configuration: FFmpegParserConfiguration(video: descriptor),
-            copyAdmission: copyAdmission
-        ) { frame in
-            callbackCount += 1
-            retainedBacking = try frame.makeVideoBacking(identity: .init(
-                generation: MediaGeneration(rawValue: 1), accessUnitID: 1
-            ))
-            XCTAssertThrowsError(try XCTUnwrap(handle).push(
-                Data([0x00]), pts: 96_000, dts: nil, duration: nil
-            )) { error in
-                XCTAssertEqual(error as? PlaybackCoreError,
-                               .videoDecode(LiveFFmpegParserHandle.malformedFrameErrorCode))
-            }
-            XCTAssertThrowsError(try XCTUnwrap(handle).drain()) { error in
-                XCTAssertEqual(error as? PlaybackCoreError,
-                               .videoDecode(LiveFFmpegParserHandle.malformedFrameErrorCode))
-            }
-            handle?.destroy()
-        }
-        try handle?.push(first, pts: 90_000, dts: nil, duration: nil)
-        try handle?.push(second + third, pts: 93_000, dts: nil, duration: nil)
-
-        XCTAssertNotNil(retainedBacking)
-        XCTAssertEqual(callbackCount, 1)
-        XCTAssertGreaterThan(ledger.chargedBytes, 0,
-                             "parser native allocation 已归还后，VideoAccessUnitBacking 仍须强持 frame 费用")
-        retainedBacking = nil
-        handle = nil
-        XCTAssertEqual(ledger.chargedBytes, 0)
-    }
-
-    func testAdmittedNativeParserFactoryCreatesFreshCancelDomainAfterDestroy() throws {
-        let descriptor = try XCTUnwrap(AssemblerTestFixtures.videoTracks().video)
-        let ledger = HLSDeliveryApplicationChargeLedger()
-        let factory = LiveFFmpegParserFactory(copyAdmissionConfiguration: .init(
-            capacity: 3, maximumBytes: 16_384, applicationLedger: ledger
-        ))
-        let first = try factory.makeParser(configuration: .init(video: descriptor)) { _ in }
-        first.destroy()
-        let received = ParserReceivedCount()
-        let second = try factory.makeParser(configuration: .init(video: descriptor)) { _ in
-            received.increment()
-        }
-        try second.push(AssemblerTestFixtures.h264ParserAccessUnit(
-            includeParameterSets: true, nal: Data([0x65, 0x88, 0x84])
-        ), pts: 90_000, dts: nil, duration: nil)
-        try second.push(AssemblerTestFixtures.h264ParserAccessUnit(
-            includeParameterSets: false, nal: Data([0x41, 0x9A, 0x22])
-        ), pts: 93_000, dts: nil, duration: nil)
-        try second.drain()
-        XCTAssertEqual(received.value, 2)
-        second.destroy()
-        XCTAssertEqual(ledger.chargedBytes, 0)
-    }
-
-    #if DEBUG
-    func testAdmittedNativeParserCancelsRealBorrowedCallbackWaitWithoutCancellingSiblingAdmission() throws {
-        let descriptor = try XCTUnwrap(AssemblerTestFixtures.videoTracks().video)
-        let ledger = HLSDeliveryApplicationChargeLedger()
-        let copyAdmission = FFmpegParserCopyAdmission(
-            capacity: 1, maximumBytes: 16_384, applicationLedger: ledger
-        )
-        let siblingAdmission = HLSDataPlaneAdmission(
-            capacity: 1, maximumBytes: 16_384, applicationLedger: ledger
-        )
-        let received = ParserReceivedCount()
-        let handle = try LiveFFmpegParserHandle(
-            configuration: FFmpegParserConfiguration(video: descriptor),
-            copyAdmission: copyAdmission
-        ) { _ in
-            received.increment()
-        }
-        let first = AssemblerTestFixtures.h264ParserAccessUnit(
-            includeParameterSets: true, nal: Data([0x65, 0x88, 0x84])
-        )
-        let second = AssemblerTestFixtures.h264ParserAccessUnit(
-            includeParameterSets: false, nal: Data([0x41, 0x9A, 0x22])
-        )
-        try handle.push(first, pts: 90_000, dts: nil, duration: nil)
-
-        let returned = DispatchSemaphore(value: 0)
-        let pushResult = ParserPushResult()
-        let pushBox = NativeParserPushBox(handle: handle)
-        DispatchQueue.global().async {
-            do { try pushBox.push(second, pts: 93_000, dts: nil, duration: nil) }
-            catch { pushResult.record(error) }
-            returned.signal()
-        }
-        let deadline = Date(timeIntervalSinceNow: 2)
-        while copyAdmission.waitingCount == 0, Date() < deadline {
-            RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.01))
-        }
-        XCTAssertEqual(copyAdmission.waitingCount, 1,
-                       "计数仅在真实 temporarilyUnavailable 的 condition.wait 前递增")
-        let siblingLease = try XCTUnwrap(siblingAdmission.acquire(bytes: 1))
-        handle.destroy()
-        XCTAssertEqual(returned.wait(timeout: .now() + 2), .success)
-        XCTAssertEqual(pushResult.error as? PlaybackCoreError,
-                       .videoDecode(LiveFFmpegParserHandle.malformedFrameErrorCode))
-        XCTAssertEqual(received.value, 0)
-        siblingLease.release()
-        XCTAssertEqual(ledger.chargedBytes, 0)
-    }
-    #endif
-
-    #if DEBUG
-    func testAdmittedNativeParserResumesSamePushAfterSharedLedgerHeadroomReleases() throws {
-        let descriptor = try XCTUnwrap(AssemblerTestFixtures.videoTracks().video)
-        let fixedBytes = HLSDeliveryApplicationChargeLedger.documentedApplicationSoftBytes - 512
-        let ledger = HLSDeliveryApplicationChargeLedger(fixedBookkeepingChargeBytes: fixedBytes)
-        let heldAdmission = HLSDataPlaneAdmission(
-            capacity: 1, maximumBytes: 512, applicationLedger: ledger
-        )
-        let copyAdmission = FFmpegParserCopyAdmission(
-            capacity: 3, maximumBytes: 16_384, applicationLedger: ledger
-        )
-        let received = ParserReceivedData()
-        let handle = try LiveFFmpegParserHandle(
-            configuration: FFmpegParserConfiguration(video: descriptor),
-            copyAdmission: copyAdmission
-        ) { frame in
-            received.append(frame.withBorrowedBytes(copiedData))
-        }
-        let first = AssemblerTestFixtures.h264ParserAccessUnit(
-            includeParameterSets: true, nal: Data([0x65, 0x88, 0x84])
-        )
-        let second = AssemblerTestFixtures.h264ParserAccessUnit(
-            includeParameterSets: false, nal: Data([0x41, 0x9A, 0x22])
-        )
-        try handle.push(first, pts: 90_000, dts: nil, duration: nil)
-        let heldLease = try XCTUnwrap(heldAdmission.acquire(bytes: 512))
-        let returned = DispatchSemaphore(value: 0)
-        let pushResult = ParserPushResult()
-        let pushBox = NativeParserPushBox(handle: handle)
-        DispatchQueue.global().async {
-            do { try pushBox.push(second, pts: 93_000, dts: nil, duration: nil) }
-            catch { pushResult.record(error) }
-            returned.signal()
-        }
-        let deadline = Date(timeIntervalSinceNow: 2)
-        while copyAdmission.waitingCount == 0, Date() < deadline {
-            RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.01))
-        }
-        XCTAssertEqual(copyAdmission.waitingCount, 1)
-        heldLease.release()
-        XCTAssertEqual(returned.wait(timeout: .now() + 2), .success)
-        XCTAssertNil(pushResult.error)
-        XCTAssertEqual(received.values.count, 1)
-        XCTAssertEqual(try XCTUnwrap(received.values.first).last, 0x84,
-                       "释放 headroom 后必须完成同一次 native push，不能重推原 packet")
-        handle.destroy()
-        XCTAssertEqual(ledger.chargedBytes, fixedBytes)
-    }
-    #endif
-
-    #if DEBUG
-    func testNativeParserTopFieldFirstUsesDisplayedFieldOrder() {
-        let frame = Int32(VPFF_PICTURE_STRUCTURE_FRAME.rawValue)
-
-        XCTAssertEqual(vp_ffmpeg_parser_debug_top_field_first(
-            Int32(VPFF_FIELD_ORDER_TT.rawValue),
-            frame
-        ), 1)
-        XCTAssertEqual(vp_ffmpeg_parser_debug_top_field_first(
-            Int32(VPFF_FIELD_ORDER_BB.rawValue),
-            frame
-        ), 0)
-        XCTAssertEqual(vp_ffmpeg_parser_debug_top_field_first(
-            Int32(VPFF_FIELD_ORDER_TB.rawValue),
-            frame
-        ), 0)
-        XCTAssertEqual(vp_ffmpeg_parser_debug_top_field_first(
-            Int32(VPFF_FIELD_ORDER_BT.rawValue),
-            frame
-        ), 1)
-    }
-    #endif
-
-    func testDrainRebindDiscardsOldStateAndIDsContinueUntilDeterministicExhaustion() throws {
-        let delayedAU = AssemblerTestFixtures.h264AccessUnit()
-        let factory = ScriptedFFmpegParserFactory(
-            pushScript: { handle, _, _, _, _, _ in
-                try handle.emit(AssemblerTestFixtures.parsedVideoFrame(bytes: delayedAU))
-            },
-            drainScript: { handle, drainIndex in
-                if handle.handleIndex == 0, drainIndex == 0 {
-                    try handle.emit(AssemblerTestFixtures.parsedVideoFrame(
-                        bytes: delayedAU,
-                        pts: 93_000,
-                        dts: 90_000
-                    ))
-                }
-            }
-        )
-        var events: [VideoAssemblerEvent] = []
-        let tracks = try AssemblerTestFixtures.videoTracks()
-        let binding = AssemblyEpochBinding(epochID: AssemblyEpochID(
-            timelineEpoch: TimelineEpochID(rawValue: 8),
-            instanceToken: 1
-        ))
-        let subject = try CompressedVideoAssembler(
-            trackSet: tracks,
-            generationProvider: { MediaGeneration(rawValue: 8) },
-            eventSink: { events.append($0) },
-            parserFactory: factory,
-            formatState: AssemblyFormatState(trackSet: tracks),
-            binding: binding,
-            startingID: UInt64.max - 1
-        )
-
-        try subject.push(AssemblerTestFixtures.videoPacket())
-        try subject.drain()
-        try subject.drain()
-        _ = binding.rebind()
-        XCTAssertEqual(events.compactMap(\.accessUnit).map(\.id), [UInt64.max - 1, UInt64.max])
-
-        XCTAssertThrowsError(try subject.push(AssemblerTestFixtures.videoPacket())) { error in
-            XCTAssertEqual(
-                error as? PlaybackCoreError,
-                .videoDecode(CompressedVideoAssembler.idExhaustedErrorCode)
-            )
-        }
-        XCTAssertEqual(factory.handles[0].destroyCount, 1)
-        XCTAssertEqual(factory.handles.count, 2)
-    }
-
     private func assertSharedAVFingerprintsRemainComplete(resetVideoFirst: Bool) throws {
         let initialASC = Data([0x11, 0x90])
         let initialAudio = try XCTUnwrap(AssemblerTestFixtures.audioTracks(
@@ -1619,18 +1083,6 @@ final class CompressedVideoAssemblerTests: XCTestCase {
         )
     }
 
-    private func notSyncAttachment(_ sampleBuffer: CMSampleBuffer) throws -> Bool {
-        guard let rawAttachments = CMSampleBufferGetSampleAttachmentsArray(
-            sampleBuffer,
-            createIfNecessary: false
-        ) else {
-            return false
-        }
-        let attachments = rawAttachments as NSArray
-        let first = try XCTUnwrap(attachments.firstObject as? NSDictionary)
-        return (first[kCMSampleAttachmentKey_NotSync] as? Bool) ?? false
-    }
-
     private func audioSystemFingerprintComponent(
         descriptor: AudioTrackDescriptor,
         magicCookie: Data
@@ -1651,119 +1103,6 @@ final class CompressedVideoAssemblerTests: XCTestCase {
             magicCookie: magicCookie
         )
     }
-    func testMonotonicDTSClampingAndExtrapolation() throws {
-        let tracks = try AssemblerTestFixtures.videoTracks()
-        var emittedAUs: [CompressedVideoAccessUnit] = []
-        let assembler = try CompressedVideoAssembler(
-            trackSet: tracks,
-            generationProvider: { MediaGeneration(rawValue: 1) },
-            eventSink: { event in
-                if case let .accessUnit(au) = event {
-                    emittedAUs.append(au)
-                }
-            },
-            formatState: AssemblyFormatState(trackSet: tracks)
-        )
-        let firstInput = AssemblerTestFixtures.h264ParserAccessUnit(
-            includeParameterSets: true,
-            nal: Data([0x65, 0x88, 0x84])
-        )
-        let secondInput = AssemblerTestFixtures.h264ParserAccessUnit(
-            includeParameterSets: false,
-            nal: Data([0x41, 0x9A, 0x22])
-        )
-        try assembler.push(AssemblerTestFixtures.videoPacket(
-            data: firstInput,
-            pts: CMTime(value: 93_000, timescale: 90_000),
-            dts: CMTime(value: 90_000, timescale: 90_000)
-        ))
-        try assembler.push(AssemblerTestFixtures.videoPacket(
-            data: secondInput,
-            pts: CMTime(value: 96_000, timescale: 90_000),
-            dts: CMTime(value: 90_000, timescale: 90_000)
-        ))
-        try assembler.drain()
-        XCTAssertGreaterThanOrEqual(emittedAUs.count, 2)
-        if emittedAUs.count >= 2 {
-            var timing0 = CMSampleTimingInfo()
-            var timing1 = CMSampleTimingInfo()
-            XCTAssertEqual(CMSampleBufferGetSampleTimingInfoArray(emittedAUs[0].sampleBuffer, entryCount: 1, arrayToFill: &timing0, entriesNeededOut: nil), noErr)
-            XCTAssertEqual(CMSampleBufferGetSampleTimingInfoArray(emittedAUs[1].sampleBuffer, entryCount: 1, arrayToFill: &timing1, entriesNeededOut: nil), noErr)
-            XCTAssertTrue(timing0.decodeTimeStamp.isValid)
-            XCTAssertTrue(timing1.decodeTimeStamp.isValid)
-            XCTAssertEqual(CMTimeCompare(timing1.decodeTimeStamp, timing0.decodeTimeStamp), 1, "DTS of second AU must be strictly greater than first AU even if source DTS was duplicate")
-        }
-    }
-}
-
-private extension VideoAssemblerEvent {
-    var accessUnit: CompressedVideoAccessUnit? {
-        guard case let .accessUnit(value) = self else { return nil }
-        return value
-    }
-
-    var formatFingerprint: MediaFormatFingerprint? {
-        guard case let .format(_, value) = self else { return nil }
-        return value
-    }
-}
-
-private final class ParserPushResult: @unchecked Sendable {
-    private let lock = NSLock()
-    private var storedError: Error?
-
-    func record(_ error: Error) { lock.withLock { storedError = error } }
-    var error: Error? { lock.withLock { storedError } }
-}
-
-/// 仅 C/D 跨线程测试桥。被调对象的 nativeCallLock 串行 push/destroy，callback 的
-/// 可变断言状态分别由下列锁槽保护；本盒不向生产 API 宣称任意 receiver 都可 Sendable。
-private final class NativeParserPushBox: @unchecked Sendable {
-    private let handle: LiveFFmpegParserHandle
-
-    init(handle: LiveFFmpegParserHandle) { self.handle = handle }
-
-    func push(_ bytes: Data, pts: Int64?, dts: Int64?, duration: Int64?) throws {
-        try handle.push(bytes, pts: pts, dts: dts, duration: duration)
-    }
-}
-
-private final class ParserReceivedCount: @unchecked Sendable {
-    private let lock = NSLock()
-    private var storedValue = 0
-
-    func increment() { lock.withLock { storedValue += 1 } }
-    var value: Int { lock.withLock { storedValue } }
-}
-
-private final class ParserReceivedData: @unchecked Sendable {
-    private let lock = NSLock()
-    private var storedValues: [Data] = []
-
-    func append(_ value: Data) { lock.withLock { storedValues.append(value) } }
-    var values: [Data] { lock.withLock { storedValues } }
-}
-
-private final class ParameterSetEntryResult: @unchecked Sendable {
-    private let lock = NSLock()
-    private var storedEntry: HLSVideoParameterSetRetention.Entry?
-    private var storedError: Error?
-
-    func record(_ entry: HLSVideoParameterSetRetention.Entry) {
-        lock.withLock { storedEntry = entry }
-    }
-
-    func record(_ error: Error) { lock.withLock { storedError = error } }
-    var entry: HLSVideoParameterSetRetention.Entry? { lock.withLock { storedEntry } }
-    var error: Error? { lock.withLock { storedError } }
-}
-
-/// Span 不可直接构造 Data；此 helper 在测试中逐字节复制，且只在借用闭包内读取。
-private func copiedData(_ bytes: borrowing Span<UInt8>) -> Data {
-    var copied = Data()
-    copied.reserveCapacity(bytes.count)
-    for index in 0..<bytes.count { copied.append(bytes[index]) }
-    return copied
 }
 
 private extension AudioAssemblerEvent {

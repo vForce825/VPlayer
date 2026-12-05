@@ -43,7 +43,12 @@ final class DemuxEventRecorder: @unchecked Sendable {
     }
 }
 
-private extension DemuxEvent {
+extension DemuxEvent {
+    var packet: DemuxPacket? {
+        guard case let .packet(packet) = self else { return nil }
+        return packet
+    }
+
     var isTerminal: Bool {
         switch self {
         case .endOfStream, .cancelled, .failure:

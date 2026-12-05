@@ -54,6 +54,14 @@ actor LiveChannelLogoDataLoader: ChannelLogoDataLoading {
     private var pendingRemoteKeys: [(key: RemoteKey, identifier: UUID)] = []
     private var activeRemoteDownloads = 0
 
+    #if DEBUG
+    var remoteRequestCountForTesting: Int { remoteRequests.count }
+    var pendingRemoteKeyCountForTesting: Int { pendingRemoteKeys.count }
+    func remoteWaiterCountForTesting(for url: URL, maximumByteCount: Int) -> Int {
+        remoteRequests[RemoteKey(url: url, maximumByteCount: maximumByteCount)]?.waiters.count ?? 0
+    }
+    #endif
+
     init(downloader: any BoundedHTTPDownloading, fileManager: FileManager) {
         self.remoteBackend = .boundedDownloader(downloader)
         self.fileManager = fileManager

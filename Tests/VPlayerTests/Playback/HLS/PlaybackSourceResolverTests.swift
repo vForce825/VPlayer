@@ -164,6 +164,159 @@ extension PlaybackSourceResolverTests {
         let retired = await resolver.isCurrent(source)
         XCTAssertFalse(retired)
     }
+
+    func testResolverRejectsDFSCyclesWhileAllowingSharedDiamondDAGNodes() async throws {
+        // 1. Direct back-edge cycle (master -> child -> master) -> .graphLimit.
+        do {
+            let master = URL(string: "https://dag.test/master.m3u8")!
+            let child = URL(string: "https://dag.test/child.m3u8")!
+            let transport = SourceTestTransport(responses: [
+                master: .init(responseURL: master, data: Data("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000\nchild.m3u8\n".utf8)),
+                child: .init(responseURL: child, data: Data("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000\nmaster.m3u8\n".utf8))
+            ])
+            let context = try sourceContext(url: master)
+            do {
+                _ = try await URLSessionPlaybackSourceResolver(transport: transport).resolve(context, reason: .initial)
+                XCTFail("Direct playlist cycle must be rejected")
+            } catch { XCTAssertEqual(error as? HLSSourceError, .graphLimit) }
+        }
+
+        // 2. Indirect 3-node cycle (master -> a -> b -> a) -> .graphLimit.
+        do {
+            let master = URL(string: "https://dag.test/m.m3u8")!
+            let nodeA = URL(string: "https://dag.test/a.m3u8")!
+            let nodeB = URL(string: "https://dag.test/b.m3u8")!
+            let transport = SourceTestTransport(responses: [
+                master: .init(responseURL: master, data: Data("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000\na.m3u8\n".utf8)),
+                nodeA: .init(responseURL: nodeA, data: Data("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000\nb.m3u8\n".utf8)),
+                nodeB: .init(responseURL: nodeB, data: Data("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000\na.m3u8\n".utf8))
+            ])
+            let context = try sourceContext(url: master)
+            do {
+                _ = try await URLSessionPlaybackSourceResolver(transport: transport).resolve(context, reason: .initial)
+                XCTFail("Indirect playlist cycle must be rejected")
+            } catch { XCTAssertEqual(error as? HLSSourceError, .graphLimit) }
+        }
+
+        // 3. Redirect-induced cycle (master -> alias.m3u8 redirecting to master) -> .graphLimit.
+        do {
+            let master = URL(string: "https://dag.test/root.m3u8")!
+            let alias = URL(string: "https://dag.test/alias.m3u8")!
+            let transport = SourceTestTransport(responses: [
+                master: .init(responseURL: master, data: Data("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000\nalias.m3u8\n".utf8)),
+                alias: .init(responseURL: master, data: Data("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000\nalias.m3u8\n".utf8))
+            ])
+            let context = try sourceContext(url: master)
+            do {
+                _ = try await URLSessionPlaybackSourceResolver(transport: transport).resolve(context, reason: .initial)
+                XCTFail("Redirect-induced cycle back to ancestor responseURL must be rejected")
+            } catch { XCTAssertEqual(error as? HLSSourceError, .graphLimit) }
+        }
+
+        // 4. Diamond DAG (master -> subA & subB, both referencing shared.m3u8) -> allowed and fetched once.
+        do {
+            let master = URL(string: "https://dag.test/diamond.m3u8")!
+            let subA = URL(string: "https://dag.test/subA.m3u8")!
+            let subB = URL(string: "https://dag.test/subB.m3u8")!
+            let shared = URL(string: "https://dag.test/shared.m3u8")!
+            let transport = SourceTestTransport(responses: [
+                master: .init(responseURL: master, data: Data("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000\nsubA.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=2000\nsubB.m3u8\n".utf8)),
+                subA: .init(responseURL: subA, data: Data("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000\nshared.m3u8\n".utf8)),
+                subB: .init(responseURL: subB, data: Data("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000\nshared.m3u8\n".utf8)),
+                shared: .init(responseURL: shared, data: Data("#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\nseg.ts\n".utf8))
+            ])
+            let context = try sourceContext(url: master)
+            let resolver = URLSessionPlaybackSourceResolver(transport: transport)
+            let source = try await resolver.resolve(context, reason: .initial)
+            guard case let .hls(graph) = source.topology else { return XCTFail("Expected HLS graph") }
+            XCTAssertEqual(graph.documents.count, 4)
+            XCTAssertNotNil(graph.document(for: shared))
+            let requests = await transport.requests
+            XCTAssertEqual(requests.count, 4, "Shared DAG node must be fetched exactly once")
+            await resolver.invalidate()
+        }
+    }
+
+    func testResolverPreservesRedirectAliasesForRootAndChildPlaylists() async throws {
+        let entryURL = URL(string: "https://alias.test/entry")!
+        let canonicalRoot = URL(string: "https://alias.test/cdn/master.m3u8")!
+        let requestedChild = URL(string: "https://alias.test/cdn/variant-req.m3u8")!
+        let canonicalChild = URL(string: "https://alias.test/edge/media-final.m3u8")!
+        let transport = SourceTestTransport(responses: [
+            entryURL: .init(responseURL: canonicalRoot, data: Data("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000\nvariant-req.m3u8\n".utf8)),
+            requestedChild: .init(responseURL: canonicalChild, data: Data("#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\nseg.ts\n".utf8))
+        ])
+        let context = try sourceContext(url: entryURL)
+        let resolver = URLSessionPlaybackSourceResolver(transport: transport)
+        let source = try await resolver.resolve(context, reason: .initial)
+        guard case let .hls(graph) = source.topology else { return XCTFail("Expected HLS graph") }
+        XCTAssertEqual(graph.rootURL, canonicalRoot)
+        XCTAssertEqual(graph.document(for: entryURL)?.responseURL, canonicalRoot)
+        XCTAssertEqual(graph.document(for: canonicalRoot)?.responseURL, canonicalRoot)
+        XCTAssertEqual(graph.document(for: requestedChild)?.responseURL, canonicalChild)
+        XCTAssertEqual(graph.document(for: canonicalChild)?.responseURL, canonicalChild)
+        await resolver.invalidate()
+    }
+
+    func testResolverEnforcesOwnerBindingCrossOwnerDenialRetirementAndRefreshReasons() async throws {
+        let url = URL(string: "https://owner.test/stream.ts")!
+        let transport = SourceTestTransport(responses: [
+            url: .init(responseURL: url, data: Data([0x47, 0x00]), completeness: .prefix)
+        ])
+        let resolver = URLSessionPlaybackSourceResolver(transport: transport)
+
+        // 1. Unbound context is denied with .unboundOwner.
+        let unbound = try PlaybackSourceContext(requestID: UUID(), sourceProfileID: UUID(), channelID: "ch", entryURL: url)
+        do {
+            _ = try await resolver.resolve(unbound, reason: .initial)
+            XCTFail("Unbound context must be rejected")
+        } catch { XCTAssertEqual(error as? HLSSourceError, .unboundOwner) }
+
+        // 2. First bound owner succeeds; a second distinct owner on the same resolver is denied.
+        let ownerAContext = try sourceContext(url: url)
+        let sourceA = try await resolver.resolve(ownerAContext, reason: .initial)
+        let ownerBContext = try sourceContext(url: url)
+        XCTAssertNotEqual(ownerAContext.owner, ownerBContext.owner)
+        do {
+            _ = try await resolver.resolve(ownerBContext, reason: .initial)
+            XCTFail("Cross-owner resolution must be rejected")
+        } catch { XCTAssertEqual(error as? HLSSourceError, .unboundOwner) }
+        let stillCurrent = await resolver.isCurrent(sourceA)
+        XCTAssertTrue(stillCurrent, "Denied cross-owner call must not evict original owner")
+
+        // 3. Retired resolver rejects subsequent resolve with .retired.
+        await resolver.invalidate()
+        do {
+            _ = try await resolver.resolve(ownerAContext, reason: .expired)
+            XCTFail("Retired resolver must reject subsequent resolve")
+        } catch { XCTAssertEqual(error as? HLSSourceError, .retired) }
+
+        // 4. Empty root body -> .byteLimit; short prefix manifest -> .incompleteEvidence.
+        let emptyTransport = SourceTestTransport(responses: [url: .init(responseURL: url, data: Data())])
+        do {
+            _ = try await URLSessionPlaybackSourceResolver(transport: emptyTransport).resolve(ownerAContext, reason: .initial)
+            XCTFail("Empty response must be rejected")
+        } catch { XCTAssertEqual(error as? HLSSourceError, .byteLimit) }
+
+        let prefixManifest = SourceTestTransport(responses: [
+            url: .init(responseURL: url, data: Data("#EXTM3U\n#EXTINF:2,\nseg.ts\n".utf8), completeness: .prefix)
+        ])
+        do {
+            _ = try await URLSessionPlaybackSourceResolver(transport: prefixManifest).resolve(ownerAContext, reason: .initial)
+            XCTFail("Truncated prefix manifest must be rejected")
+        } catch { XCTAssertEqual(error as? HLSSourceError, .incompleteEvidence) }
+
+        // 5. refreshReason classifies 401/403 as .unauthorized and past explicitExpiry as .expired.
+        let expiry = Date(timeIntervalSince1970: 1_000)
+        let expiringContext = try PlaybackSourceContext(requestID: ownerAContext.requestID, sourceProfileID: UUID(), channelID: "ch",
+            entryURL: url, explicitExpiry: expiry).bound(to: try XCTUnwrap(ownerAContext.owner))
+        let expiringSource = ResolvedPlaybackSource(context: expiringContext, responseURL: url, generation: 1, topology: .media(Data([0x47])))
+        XCTAssertTrue(expiringSource.requiresManagedTransport)
+        XCTAssertEqual(expiringSource.refreshReason(at: Date(timeIntervalSince1970: 500), responseStatus: 401), .unauthorized)
+        XCTAssertEqual(expiringSource.refreshReason(at: Date(timeIntervalSince1970: 500), responseStatus: 403), .unauthorized)
+        XCTAssertEqual(expiringSource.refreshReason(at: Date(timeIntervalSince1970: 1_000)), .expired)
+        XCTAssertNil(expiringSource.refreshReason(at: Date(timeIntervalSince1970: 999), responseStatus: 200))
+    }
 }
 
 private actor JoiningSourceTestTransport: HLSResourceTransport {

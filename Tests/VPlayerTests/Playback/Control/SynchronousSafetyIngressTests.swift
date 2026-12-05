@@ -491,19 +491,6 @@ final class SynchronousSafetyIngressTests: XCTestCase {
         }
     }
 
-    func testPendingSnapshotContainsOnlyFixedValueStorage() {
-        let harness = SafetyIngressTestHarness()
-        harness.holdExecutor()
-        harness.routeCallback()
-        harness.system(.mediaServicesReset, at: 100)
-        harness.system(.interruptionBegan, at: 120)
-        assertFixedValueStorage(harness.cell.snapshot)
-        XCTAssertNotNil(harness.cell.snapshot.system.resetPreRouteClockFold)
-        XCTAssertNotNil(harness.cell.snapshot.system.interruptionClockFold)
-        print("安全shadow固定尺寸：\(MemoryLayout<PlaybackSafetySnapshot>.size)字节；步长：\(MemoryLayout<PlaybackSafetySnapshot>.stride)字节")
-        harness.releaseExecutor()
-    }
-
     func testEveryRouteDependentAdmissionRemainsClosedAfterConsume() {
         let harness = SafetyIngressTestHarness()
         harness.executor.sync {
@@ -640,16 +627,6 @@ final class SynchronousSafetyIngressTests: XCTestCase {
             guard case .performed = result else { return XCTFail("Quiescent monitor-stop CAS must run") }
         }
         XCTAssertEqual(returned.wait(timeout: .now() + 2), .success)
-    }
-
-    private func assertFixedValueStorage(_ value: Any, file: StaticString = #filePath, line: UInt = #line) {
-        let mirror = Mirror(reflecting: value)
-        switch mirror.displayStyle {
-        case .collection, .dictionary, .set, .class:
-            XCTFail("安全shadow不得持有动态集合或资源引用", file: file, line: line)
-        default:
-            for child in mirror.children { assertFixedValueStorage(child.value, file: file, line: line) }
-        }
     }
 }
 

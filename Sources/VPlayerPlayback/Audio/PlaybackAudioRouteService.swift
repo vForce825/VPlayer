@@ -90,6 +90,9 @@ public final class PlaybackAudioRouteService: PlaybackAudioSessionCompletionRece
 
     deinit {
         if let routeObserver { notificationCenter.removeObserver(routeObserver) }
+        #if os(macOS)
+        macDeviceObserver?.stop()
+        #endif
         timer.setEventHandler {}
         timer.cancel()
     }

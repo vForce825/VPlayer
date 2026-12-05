@@ -9,7 +9,7 @@ import XCTest
 
 final class CompressedAudioOriginTests: XCTestCase {
     func testCompressedAuthorityWithoutSharedExecutorCannotBindOutputPlan() throws {
-        let harness = try Task16AC3Harness(
+        let harness = try AC3CompressedAudioHarness(
             sampleRate: 48_000,
             fscod: 0,
             ownerSeed: 39_000,
@@ -21,7 +21,7 @@ final class CompressedAudioOriginTests: XCTestCase {
     }
 
     func testSharedExecutorQueuesConcurrentTimelineResetBeforeStaleRegistration() throws {
-        let harness = try Task16AC3Harness(sampleRate: 48_000, fscod: 0, ownerSeed: 39_100)
+        let harness = try AC3CompressedAudioHarness(sampleRate: 48_000, fscod: 0, ownerSeed: 39_100)
         let raw = try harness.makeUnregisteredMember(
             fscod: 0,
             frmsizecod: 20,
@@ -39,7 +39,7 @@ final class CompressedAudioOriginTests: XCTestCase {
         }
         XCTAssertEqual(entered.wait(timeout: .now() + 1), .success)
 
-        let reset = Task16TimelineResetProbe(
+        let reset = TimelineResetProbe(
             timeline: timeline,
             tracks: harness.timelineTracks
         )
@@ -60,7 +60,7 @@ final class CompressedAudioOriginTests: XCTestCase {
     }
 
     func testStaleAuthorizationAfterRegistrationCannotIssueLeaseOrConsumeOwnership() throws {
-        let harness = try Task16AC3Harness(sampleRate: 48_000, fscod: 0, ownerSeed: 39_300)
+        let harness = try AC3CompressedAudioHarness(sampleRate: 48_000, fscod: 0, ownerSeed: 39_300)
         let ownership = AudioServiceInputUnitOwnership()
         let raw = try harness.makeUnregisteredMember(
             fscod: 0,
@@ -107,7 +107,7 @@ final class CompressedAudioOriginTests: XCTestCase {
         weak var weakAuthorization: CompressedAudioCandidatePlanAuthorization?
 
         do {
-            let harness = try Task16AC3Harness(sampleRate: 48_000, fscod: 0, ownerSeed: 39_500)
+            let harness = try AC3CompressedAudioHarness(sampleRate: 48_000, fscod: 0, ownerSeed: 39_500)
             let raw = try harness.makeUnregisteredMember(
                 fscod: 0,
                 frmsizecod: 20,
@@ -136,7 +136,7 @@ final class CompressedAudioOriginTests: XCTestCase {
     }
 
     func testTimelineOpaquePlanBindsRealOriginTargetCoordinatorAndFullAdmission() throws {
-        let harness = try Task16AC3Harness(sampleRate: 48_000, fscod: 0, ownerSeed: 40_000)
+        let harness = try AC3CompressedAudioHarness(sampleRate: 48_000, fscod: 0, ownerSeed: 40_000)
         let raw = try harness.makeUnregisteredMember(
             fscod: 0,
             frmsizecod: 20,
@@ -158,13 +158,13 @@ final class CompressedAudioOriginTests: XCTestCase {
             admission: harness.mutatedAdmissions()[0]
         ))
 
-        let other = try Task16AC3Harness(sampleRate: 48_000, fscod: 0, ownerSeed: 40_200)
+        let other = try AC3CompressedAudioHarness(sampleRate: 48_000, fscod: 0, ownerSeed: 40_200)
         XCTAssertNil(other.coordinator.authorizeCompressedCandidate(plan),
                      "绑定目标 coordinator 的 plan 不能跨 issuer 使用")
     }
 
     func testAuthorizedDirectLeaseRejectsLegacyTransferBeforeAnyStateMutation() throws {
-        let harness = try Task16AC3Harness(sampleRate: 48_000, fscod: 0, ownerSeed: 40_300)
+        let harness = try AC3CompressedAudioHarness(sampleRate: 48_000, fscod: 0, ownerSeed: 40_300)
         let member = try harness.makeMember(
             fscod: 0,
             frmsizecod: 20,
@@ -189,7 +189,7 @@ final class CompressedAudioOriginTests: XCTestCase {
     }
 
     func testTimelineUnknownOrMiddleOriginCannotSignPlanOpenGateOrIssueLease() throws {
-        let unknownHarness = try Task16AC3Harness(sampleRate: 48_000, fscod: 0, ownerSeed: 40_400)
+        let unknownHarness = try AC3CompressedAudioHarness(sampleRate: 48_000, fscod: 0, ownerSeed: 40_400)
         let raw = try unknownHarness.makeUnregisteredMember(
             fscod: 0,
             frmsizecod: 20,
@@ -197,7 +197,7 @@ final class CompressedAudioOriginTests: XCTestCase {
         )
         let unknown = try unknownHarness.makeTimelineWithoutOrigin()
         XCTAssertNil(unknown.makeCompressedAudioCandidatePlan())
-        let middleHarness = try Task16AC3Harness(sampleRate: 48_000, fscod: 0, ownerSeed: 40_500)
+        let middleHarness = try AC3CompressedAudioHarness(sampleRate: 48_000, fscod: 0, ownerSeed: 40_500)
         let middle = try middleHarness.makeTimelineWithMiddleVideoOrigin()
         XCTAssertNil(middle.makeCompressedAudioCandidatePlan())
         XCTAssertEqual(unknownHarness.coordinator.audioServiceRegistryUsage.branchGates, 0)
@@ -211,7 +211,7 @@ final class CompressedAudioOriginTests: XCTestCase {
     }
 
     func testTimelinePlanAndAuthorizationExpireAcrossGenerationChange() throws {
-        let harness = try Task16AC3Harness(sampleRate: 48_000, fscod: 0, ownerSeed: 40_600)
+        let harness = try AC3CompressedAudioHarness(sampleRate: 48_000, fscod: 0, ownerSeed: 40_600)
         let raw = try harness.makeUnregisteredMember(
             fscod: 0,
             frmsizecod: 20,
@@ -236,7 +236,7 @@ final class CompressedAudioOriginTests: XCTestCase {
         let cases: [(UInt8, Int32)] = [(0, 48_000), (1, 44_100), (2, 32_000)]
 
         for (fscod, sampleRate) in cases {
-            let harness = try Task16AC3Harness(sampleRate: sampleRate, fscod: fscod, ownerSeed: UInt64(sampleRate))
+            let harness = try AC3CompressedAudioHarness(sampleRate: sampleRate, fscod: fscod, ownerSeed: UInt64(sampleRate))
             let member = try harness.makeMember(fscod: fscod, frmsizecod: 20, presentationTimeStamp: .zero)
             let builder = try AC3DirectAccessUnitBuilder(
                 coordinator: harness.coordinator,
@@ -289,7 +289,7 @@ final class CompressedAudioOriginTests: XCTestCase {
     }
 
     func testAC3Dac3UsesBitRateCodeAndAllowsOnly44100FrameSizeParityAlternation() throws {
-        let harness = try Task16AC3Harness(sampleRate: 44_100, fscod: 1, ownerSeed: 50_000)
+        let harness = try AC3CompressedAudioHarness(sampleRate: 44_100, fscod: 1, ownerSeed: 50_000)
         let even = try harness.makeMember(fscod: 1, frmsizecod: 20, presentationTimeStamp: .zero)
         let builder = try AC3DirectAccessUnitBuilder(
             coordinator: harness.coordinator,
@@ -325,7 +325,7 @@ final class CompressedAudioOriginTests: XCTestCase {
         ]))
 
         for (offset, mutation) in [(0, (UInt8(22), UInt8(2))), (1, (UInt8(20), UInt8(0)))] {
-            let driftHarness = try Task16AC3Harness(
+            let driftHarness = try AC3CompressedAudioHarness(
                 sampleRate: 48_000,
                 fscod: 0,
                 ownerSeed: UInt64(51_000 + offset * 100)
@@ -437,7 +437,7 @@ final class CompressedAudioOriginTests: XCTestCase {
 
     func testWriterExpectedIdentityRejectsEveryOwnerAdmissionAndBundleFieldMutation() throws {
         for ownerKind in [Task16OwnerKind.audioVideo, .audioOnly] {
-            let harness = try Task16AC3Harness(
+            let harness = try AC3CompressedAudioHarness(
                 sampleRate: 48_000,
                 fscod: 0,
                 ownerSeed: ownerKind == .audioVideo ? 80_000 : 81_000,
@@ -453,7 +453,7 @@ final class CompressedAudioOriginTests: XCTestCase {
             XCTAssertTrue(expected.accepts(valid.writerSubmission))
 
             for (name, admission) in harness.mutatedAdmissions().enumerated() {
-                let mutationHarness = try Task16AC3Harness(
+                let mutationHarness = try AC3CompressedAudioHarness(
                     sampleRate: 48_000,
                     fscod: 0,
                     ownerSeed: ownerKind == .audioVideo ? 80_000 : 81_000,
@@ -540,7 +540,7 @@ final class CompressedAudioOriginTests: XCTestCase {
     }
 
     func testWriterClaimIsOneShotAndReplayCannotReleaseOrAppendAgain() throws {
-        let harness = try Task16AC3Harness(sampleRate: 48_000, fscod: 0, ownerSeed: 88_000)
+        let harness = try AC3CompressedAudioHarness(sampleRate: 48_000, fscod: 0, ownerSeed: 88_000)
         let member = try harness.makeMember(fscod: 0, frmsizecod: 20, presentationTimeStamp: .zero)
         let accessUnit = try harness.build(member: member, admission: harness.admission, bundleNonce: 88_100)
         let expected = CompressedAudioWriterExpectedIdentity(
@@ -576,12 +576,12 @@ final class CompressedAudioOriginTests: XCTestCase {
             digest: .zero
         ))
 
-        let harness = try Task16AC3Harness(sampleRate: 48_000, fscod: 0, ownerSeed: 89_100)
+        let harness = try AC3CompressedAudioHarness(sampleRate: 48_000, fscod: 0, ownerSeed: 89_100)
         XCTAssertEqual(harness.coordinator.claimedCompressedWriterSubmissionCount, 0)
     }
 
     func testDac3AndDec3FinalValidationRejectsMissingDuplicateWrongTypeReservedAndTamperedFields() throws {
-        let ac3Harness = try Task16AC3Harness(sampleRate: 48_000, fscod: 0, ownerSeed: 90_000)
+        let ac3Harness = try AC3CompressedAudioHarness(sampleRate: 48_000, fscod: 0, ownerSeed: 90_000)
         let ac3Member = try ac3Harness.makeMember(fscod: 0, frmsizecod: 20, presentationTimeStamp: .zero)
         let ac3 = try ac3Harness.build(member: ac3Member, admission: ac3Harness.admission, bundleNonce: 90_100)
             .formatConfiguration
@@ -647,25 +647,9 @@ final class CompressedAudioOriginTests: XCTestCase {
         XCTAssertThrowsError(try eac3.validateFinalBoxes([mismatchedEAC3.serializedBox]))
     }
 
-    func testConfigurationEvidenceStopsAtVerifiedBoxesUntilTask17ProvidesRealSealedBacking() throws {
-        let configuration = CompressedAudioFormatConfiguration.eac3(try EAC3CompressedAudioConfiguration(
-            sampleRate: 48_000,
-            bsid: 16,
-            bsmod: 0,
-            audioCodingMode: 2,
-            hasLFE: false,
-            asvc: false,
-            maximumDataRateKbps: 24
-        ))
-        XCTAssertNoThrow(try configuration.validateFinalBoxes([configuration.serializedBox]))
-        var wrongDigestEvidence = configuration.serializedBox
-        wrongDigestEvidence[9] ^= 0x01
-        XCTAssertThrowsError(try configuration.validateFinalBoxes([wrongDigestEvidence]))
-    }
-
     func testIneligibleOriginCannotOpenCompressedGateOrIssueLeaseAndDecoderSiblingConsumesOnce() throws {
         for originKind in 0..<2 {
-            let harness = try Task16AC3Harness(
+            let harness = try AC3CompressedAudioHarness(
                 sampleRate: 48_000,
                 fscod: 0,
                 ownerSeed: UInt64(101_000 + originKind * 100)
@@ -705,434 +689,76 @@ final class CompressedAudioOriginTests: XCTestCase {
             ), .alreadyDisposed)
         }
     }
-}
 
-private enum Task16OwnerKind: Equatable {
-    case audioVideo
-    case audioOnly
-}
-
-private struct Task16AC3Member {
-    let unit: AudioServiceInputUnit
-    let proof: AdmittedAudioServiceInputUnitProof
-    let lease: AudioServiceBranchLease
-    let authorization: CompressedAudioCandidatePlanAuthorization
-}
-
-private struct Task16UnregisteredAC3Member {
-    let unit: AudioServiceInputUnit
-    let proof: AdmittedAudioServiceInputUnitProof
-}
-
-private final class Task16AC3Harness {
-    let coordinator: AudioServiceSemanticCoordinator
-    let sharedControlExecutor: PlaybackControlExecutor?
-    let admission: AudioBranchAdmissionIdentity
-    let aggregationAdmission: AudioBranchAdmissionIdentity
-    private let source: AudioTrackDescriptor
-    private let fscod: UInt8
-    private let ownerSeed: UInt64
-    private let ownerKind: Task16OwnerKind
-    private var nextIdentity: UInt64
-
-    var timelineTracks: DemuxTrackSet {
-        DemuxTrackSet(selectedProgramID: 7, video: nil, audio: source)
+    func testEmittedAACUsesExactASCDespiteConventionalSampleEntryFields() throws {
+        for asc in [Data([0x12, 0x08]), Data([0x12, 0x30]), Data([0x11, 0x90])] {
+            let parsed = try AudioSpecificConfig.parse(asc)
+            let facts = try FMP4CompressedAudioInspection.initialization(CompressedAudioMP4BoxBuilder.initialization(
+                entry: "mp4a", children: CompressedAudioMP4BoxBuilder.box("esds", Data(repeating: 0, count: 4)
+                    + parsed.coreAudioMagicCookie), timescale: parsed.outputSampleRate))
+            XCTAssertEqual(facts.sampleEntry, 0x6d703461)
+            XCTAssertEqual(facts.decoderConfiguration, asc)
+            XCTAssertEqual(facts.timescale, parsed.outputSampleRate)
+            XCTAssertEqual(facts.sampleEntryChannelCount, 2)
+            XCTAssertEqual(facts.sampleEntrySampleRate, 48_000)
+        }
     }
 
-    init(
-        sampleRate: Int32,
-        fscod: UInt8,
-        ownerSeed: UInt64,
-        ownerKind: Task16OwnerKind = .audioVideo,
-        admissionAuthority: AudioBranchAdmissionIdentity? = nil,
-        usesSharedControlExecutor: Bool = true
-    ) throws {
-        self.fscod = fscod
-        self.ownerSeed = ownerSeed
-        self.ownerKind = ownerKind
-        nextIdentity = ownerSeed + 100
-        source = AudioTrackDescriptor(
-            streamIndex: 1,
-            codec: .ac3,
-            timeBase: MediaRational(num: 1, den: sampleRate)!,
-            sampleRate: sampleRate,
-            channelLayout: .init(channelCount: 2, nativeMask: 3),
-            extradata: Data(),
-            metadata: .init(role: .main, service: .independentMain, dispositions: [.default])
-        )
-        let owner = Self.owner(kind: ownerKind, seed: ownerSeed)
-        admission = .directCompressed(
-            owner,
-            branchGeneration: ownerSeed + 10,
-            admissionFenceRevision: ownerSeed + 11
-        )
-        aggregationAdmission = .eac3Aggregation(
-            owner,
-            branchGeneration: ownerSeed + 10,
-            admissionFenceRevision: ownerSeed + 11
-        )
-        sharedControlExecutor = usesSharedControlExecutor
-            ? Self.makeControlExecutor()
-            : nil
-        coordinator = AudioServiceSemanticCoordinator(
-            source: source,
-            sourceTrackIdentity: .init(streamIndex: 1, trackNonce: ownerSeed + 1),
-            inputFormatGeneration: .init(rawValue: ownerSeed + 2),
-            allocator: PlaybackIdentityAllocator(),
-            compressedOutputAdmissionAuthority: admissionAuthority ?? admission,
-            sharedControlExecutor: sharedControlExecutor
-        )
-        let receiptBytes = AssemblerTestFixtures.syntheticAC3Frame(fscod: fscod, frmsizecod: 20, bsmod: 0)
-        let receiptUnit = makeUnit(bytes: receiptBytes, presentationTimeStamp: .zero)
-        _ = try coordinator.establishReceipt(selectedProgramID: 7, firstInputUnit: receiptUnit)
+    func testActualDolbyConfigurationAndExactChannelBoxAreExtracted() throws {
+        let ac3 = try AC3CompressedAudioConfiguration(inspection: .init(frameSize: 1_536,
+            sampleRate: 48_000, sampleCount: 1_536, channelCount: 6,
+            fscod: 0, bsid: 8, bsmod: 0, acmod: 7, lfeon: true, frmsizecod: 20))
+        let eac3 = try EAC3CompressedAudioConfiguration(sampleRate: 48_000, bsid: 16,
+            bsmod: 0, audioCodingMode: 7, hasLFE: true, asvc: false, maximumDataRateKbps: 6_144)
+        for config: CompressedAudioFormatConfiguration in [.ac3(ac3), .eac3(eac3)] {
+            let entry = config.codec == .ac3 ? "ac-3" : "ec-3"
+            let channel = CompressedAudioMP4BoxBuilder.channel(bitmap: 0x60F)
+            let data = CompressedAudioMP4BoxBuilder.initialization(entry: entry, children: config.serializedBox + channel)
+            let facts = try FMP4CompressedAudioInspection.initialization(data)
+            XCTAssertEqual(facts.decoderConfiguration, config.serializedBox)
+            XCTAssertEqual(facts.channelLayout, .bitmap(0x60F))
+            XCTAssertEqual(facts.sampleEntryChannelCount, 2,
+                "Dolby channel count derives from dac3/dec3, not this conventional field")
+            XCTAssertThrowsError(try FMP4CompressedAudioInspection.initialization(
+                CompressedAudioMP4BoxBuilder.initialization(entry: entry, children: config.serializedBox + channel + channel)))
+            let absent = try FMP4CompressedAudioInspection.initialization(
+                CompressedAudioMP4BoxBuilder.initialization(entry: entry, children: config.serializedBox))
+            XCTAssertNil(absent.channelLayout, "Missing layout is not inferred by parser")
+        }
     }
 
-    func makeMember(
-        fscod: UInt8,
-        frmsizecod: UInt8,
-        acmod: UInt8 = 2,
-        presentationTimeStamp: CMTime,
-        admission: AudioBranchAdmissionIdentity? = nil
-    ) throws -> Task16AC3Member {
-        let bytes = AssemblerTestFixtures.syntheticAC3Frame(
-            fscod: fscod,
-            frmsizecod: frmsizecod,
-            bsid: 8,
-            bsmod: 0,
-            acmod: acmod,
-            lfeon: false
-        )
-        let unit = makeUnit(bytes: bytes, presentationTimeStamp: presentationTimeStamp)
-        let nonce = try coordinator.installValidation(for: unit)
-        let proof = try coordinator.makeProof(for: unit, validationNonce: nonce)
-        guard case let .admitted(admitted) = coordinator.admit(
-            proof,
-            ownership: AudioServiceInputUnitOwnership()
-        ) else {
-            throw coordinator.failure ?? AudioServiceSemanticFailure.staleProof
-        }
-        let selectedAdmission = admission ?? self.admission
-        let existingAuthorization = coordinator.withAudioServiceCAS {
-            coordinator.audioServiceLeaseState.branchGates.first {
-                $0.admissionIdentity == selectedAdmission
-            }?.compressedAuthorization
-        }
-        let authorization: CompressedAudioCandidatePlanAuthorization
-        if let existingAuthorization {
-            authorization = existingAuthorization
-        } else {
-            let timeline = try makeTimeline(origin: presentationTimeStamp)
-            let plan = try XCTUnwrap(timeline.makeCompressedAudioCandidatePlan())
-            authorization = try XCTUnwrap(coordinator.authorizeCompressedCandidate(plan))
-        }
-        guard try coordinator.registerEligibleCompressedPlan(authorization, for: admitted),
-              let lease = try coordinator.issueAudioServiceBranchLease(
-                  for: admitted,
-                  admission: selectedAdmission
-              ) else {
-            throw AudioServiceSemanticFailure.staleProof
-        }
-        return Task16AC3Member(
-            unit: unit,
-            proof: admitted,
-            lease: lease,
-            authorization: authorization
-        )
-    }
-
-    func makeTimelineWithoutOrigin() throws -> HLSTimelineCoordinator {
-        let binding = try XCTUnwrap(coordinator.bindCompressedOutputPlan())
-        let sampleRate = source.sampleRate
-        let parserFactory = ScriptedFFmpegParserFactory { handle, _, bytes, pts, _, _ in
-            try handle.emit(AssemblerTestFixtures.parsedAudioFrame(
-                bytes: bytes,
-                pts: pts,
-                sampleRate: sampleRate,
-                channels: 2,
-                frameSamples: 1_536,
-                nativeMask: 3
-            ))
-        }
-        let timeline = HLSTimelineCoordinator(
-            parserFactory: parserFactory,
-            compressedAudioOutputPlanBinding: binding
-        )
-        _ = try timeline.consume(.tracks(timelineTracks))
-        return timeline
-    }
-
-    func makeTimeline(origin: CMTime) throws -> HLSTimelineCoordinator {
-        let timeline = try makeTimelineWithoutOrigin()
-        let frame = AssemblerTestFixtures.syntheticAC3Frame(
-            fscod: fscod,
-            frmsizecod: 20,
-            bsmod: 0
-        )
-        let events = try timeline.consume(.packet(DemuxPacket(
-            streamIndex: source.streamIndex,
-            codec: .audio(.ac3),
-            data: frame,
-            presentationTimeStamp: origin,
-            decodeTimeStamp: .invalid,
-            duration: .invalid,
-            isKey: false,
-            isCorrupt: false
-        )))
-        XCTAssertEqual(events.reduce(into: 0) { count, event in
-            if case .originEstablished = event { count += 1 }
-        }, 1, "真实完整 AC-3 AU 必须先建立 timeline origin")
-        return timeline
-    }
-
-    func makeTimelineWithMiddleVideoOrigin() throws -> HLSTimelineCoordinator {
-        let binding = try XCTUnwrap(coordinator.bindCompressedOutputPlan())
-        let sampleRate = source.sampleRate
-        let parserFactory = ScriptedFFmpegParserFactory { handle, _, bytes, pts, dts, _ in
-            if handle.handleIndex == 0 {
-                try handle.emit(AssemblerTestFixtures.parsedAudioFrame(
-                    bytes: bytes,
-                    pts: pts,
-                    sampleRate: sampleRate,
-                    channels: 2,
-                    frameSamples: 1_536,
-                    nativeMask: 3
-                ))
-            } else {
-                try handle.emit(FFmpegParsedFrame(
-                    bytes: bytes,
-                    pts: pts,
-                    dts: dts,
-                    duration: CMTime(value: 1, timescale: 48_000),
-                    fieldOrder: Int32(CodedFieldOrder.progressive.rawValue),
-                    pictureStructure: Int32(PictureStructure.frame.rawValue),
-                    keyFrame: true,
-                    repeatPicture: false,
-                    topFieldFirst: nil,
-                    interlaced: false,
-                    sampleRate: 0,
-                    channels: 0,
-                    frameSamples: 0,
-                    channelLayout: nil
-                ))
+    func testDolbyValidationUsesEmittedLayoutAndConfigurationForBothCodecs() throws {
+        let ac3 = try AC3CompressedAudioConfiguration(inspection: .init(frameSize: 1_536,
+            sampleRate: 48_000, sampleCount: 1_536, channelCount: 6,
+            fscod: 0, bsid: 8, bsmod: 0, acmod: 7, lfeon: true, frmsizecod: 20))
+        let eac3 = try EAC3CompressedAudioConfiguration(sampleRate: 48_000, bsid: 16,
+            bsmod: 0, audioCodingMode: 7, hasLFE: true, asvc: false, maximumDataRateKbps: 6_144)
+        for config: CompressedAudioFormatConfiguration in [.ac3(ac3), .eac3(eac3)] {
+            let entry = config.codec == .ac3 ? "ac-3" : "ec-3"
+            for mask: UInt64 in [0x3F, 0x60F] {
+                let source = AudioChannelLayout(channelCount: 6, nativeMask: mask)
+                let bytes = CompressedAudioMP4BoxBuilder.initialization(
+                    entry: entry,
+                    children: config.serializedBox + CompressedAudioMP4BoxBuilder.channel(bitmap: UInt32(mask))
+                )
+                let evidence = try DolbyWriterInitializationEvidence.validate(bytes, configuration: config, sourceLayout: source)
+                XCTAssertEqual(evidence.channelPositions, UInt32(mask))
+                XCTAssertThrowsError(try DolbyWriterInitializationEvidence.validate(
+                    CompressedAudioMP4BoxBuilder.initialization(entry: entry, children: config.serializedBox),
+                    configuration: config, sourceLayout: source)) { error in
+                    XCTAssertEqual(error as? CompressedAudioInitializationRejection, .invalidConfiguration)
+                }
+                XCTAssertThrowsError(try DolbyWriterInitializationEvidence.validate(bytes,
+                    configuration: config, sourceLayout: .init(channelCount: 6, nativeMask: mask == 0x3F ? 0x60F : 0x3F)))
             }
         }
-        let video = VideoTrackDescriptor(
-            streamIndex: 2,
-            codec: .hevc,
-            timeBase: MediaRational(num: 1, den: 48_000)!,
-            width: 16,
-            height: 16,
-            videoDelay: 0,
-            extradata: Data(),
-            frameRate: MediaRational(num: 24, den: 1),
-            fieldOrder: .progressive
-        )
-        let timeline = HLSTimelineCoordinator(
-            parserFactory: parserFactory,
-            compressedAudioOutputPlanBinding: binding
-        )
-        _ = try timeline.consume(.tracks(DemuxTrackSet(
-            selectedProgramID: 7,
-            video: video,
-            audio: source
-        )))
-        let frame = AssemblerTestFixtures.syntheticAC3Frame(
-            fscod: fscod,
-            frmsizecod: 20,
-            bsmod: 0
-        )
-        _ = try timeline.consume(.packet(DemuxPacket(
-            streamIndex: source.streamIndex,
-            codec: .audio(.ac3),
-            data: frame,
-            presentationTimeStamp: .zero,
-            decodeTimeStamp: .invalid,
-            duration: .invalid,
-            isKey: false,
-            isCorrupt: false
-        )))
-        for value in -7 ... -1 {
-            _ = try timeline.consume(.packet(DemuxPacket(
-                streamIndex: 2,
-                codec: .video(.hevc),
-                data: AssemblerTestFixtures.hevcAccessUnit(nal: Data([0x02, 0x01, 0x80])),
-                presentationTimeStamp: CMTime(value: Int64(value), timescale: 48_000),
-                decodeTimeStamp: .invalid,
-                duration: CMTime(value: 1, timescale: 48_000),
-                isKey: false,
-                isCorrupt: false
-            )))
-        }
-        let events = try timeline.consume(.packet(DemuxPacket(
-            streamIndex: 2,
-            codec: .video(.hevc),
-            data: AssemblerTestFixtures.hevcAccessUnit(),
-            presentationTimeStamp: CMTime(value: 1, timescale: 48_000),
-            decodeTimeStamp: .invalid,
-            duration: CMTime(value: 1, timescale: 48_000),
-            isKey: true,
-            isCorrupt: false
-        )))
-        XCTAssertEqual(events.reduce(into: 0) { count, event in
-            if case .originEstablished = event { count += 1 }
-        }, 1, "视频 IDR 必须在完整 AC-3 AU 中间建立真实 timeline origin")
-        return timeline
     }
 
-    func makeUnregisteredMember(
-        fscod: UInt8,
-        frmsizecod: UInt8,
-        presentationTimeStamp: CMTime,
-        ownership: AudioServiceInputUnitOwnership = AudioServiceInputUnitOwnership()
-    ) throws -> Task16UnregisteredAC3Member {
-        let bytes = AssemblerTestFixtures.syntheticAC3Frame(
-            fscod: fscod,
-            frmsizecod: frmsizecod,
-            bsid: 8,
-            bsmod: 0,
-            acmod: 2,
-            lfeon: false
-        )
-        let unit = makeUnit(bytes: bytes, presentationTimeStamp: presentationTimeStamp)
-        let nonce = try coordinator.installValidation(for: unit)
-        let proof = try coordinator.makeProof(for: unit, validationNonce: nonce)
-        guard case let .admitted(admitted) = coordinator.admit(
-            proof,
-            ownership: ownership
-        ) else {
-            throw coordinator.failure ?? AudioServiceSemanticFailure.staleProof
-        }
-        return Task16UnregisteredAC3Member(unit: unit, proof: admitted)
-    }
-
-    func build(
-        member: Task16AC3Member,
-        admission: AudioBranchAdmissionIdentity,
-        bundleNonce: UInt64
-    ) throws -> CompressedAudioAccessUnit {
-        try AC3DirectAccessUnitBuilder(
-            coordinator: coordinator,
-            authorization: member.authorization
-        ).makeAccessUnit(
-            inputUnit: member.unit,
-            admittedProof: member.proof,
-            directLease: member.lease,
-            bundleNonce: .init(rawValue: bundleNonce)
-        )
-    }
-
-    func mutatedAdmissions() -> [AudioBranchAdmissionIdentity] {
-        let seed = ownerSeed
-        let expectedOwner = Self.owner(kind: ownerKind, seed: seed)
-        var owners = [
-            Self.owner(kind: ownerKind == .audioVideo ? .audioOnly : .audioVideo, seed: seed),
-            Self.owner(kind: ownerKind, seed: seed, lifecycleDelta: 1),
-            Self.owner(kind: ownerKind, seed: seed, itemDelta: 1),
-            Self.owner(kind: ownerKind, seed: seed, mediaDelta: 1),
-            Self.owner(kind: ownerKind, seed: seed, participantDelta: 1),
-            Self.owner(kind: ownerKind, seed: seed, renditionDelta: 1),
-        ]
-        if ownerKind == .audioOnly {
-            owners.append(Self.owner(kind: ownerKind, seed: seed, selectionDelta: 1))
-            owners.append(Self.owner(kind: ownerKind, seed: seed, candidateDelta: 1))
-        }
-        var admissions = owners.map {
-            AudioBranchAdmissionIdentity.directCompressed(
-                $0,
-                branchGeneration: seed + 10,
-                admissionFenceRevision: seed + 11
-            )
-        }
-        admissions.append(.directCompressed(
-            expectedOwner,
-            branchGeneration: seed + 12,
-            admissionFenceRevision: seed + 11
-        ))
-        admissions.append(.directCompressed(
-            expectedOwner,
-            branchGeneration: seed + 10,
-            admissionFenceRevision: seed + 12
-        ))
-        return admissions
-    }
-
-    private func makeUnit(bytes: Data, presentationTimeStamp: CMTime) -> AudioServiceInputUnit {
-        defer { nextIdentity += 1 }
-        return try! AudioServiceInputUnit(
-            identity: .init(rawValue: nextIdentity),
-            backing: AudioServiceInputBacking(identity: .init(rawValue: nextIdentity + 10_000), bytes: bytes),
-            byteRange: AudioServiceByteRange(offset: 0, length: bytes.count)!,
-            presentationTimeStamp: presentationTimeStamp,
-            parserSampleCount: 1_536,
-            parserSampleRate: source.sampleRate,
-            parserChannelLayout: .init(channelCount: 2, nativeMask: 3),
-            containerMarkedCorrupt: false
-        )
-    }
-
-    private static func owner(
-        kind: Task16OwnerKind,
-        seed: UInt64,
-        lifecycleDelta: UInt64 = 0,
-        selectionDelta: UInt64 = 0,
-        candidateDelta: UInt64 = 0,
-        itemDelta: UInt64 = 0,
-        mediaDelta: UInt64 = 0,
-        participantDelta: UInt64 = 0,
-        renditionDelta: UInt64 = 0
-    ) -> CompressedAudioBranchOwnerIdentity {
-        let lifecycle = AudioServiceLeaseTestHarness.makeLifecycle(outputNonce: seed + lifecycleDelta)
-        switch kind {
-        case .audioVideo:
-            return .audioVideo(
-                outputLifecycleEpoch: lifecycle,
-                itemGeneration: .init(rawValue: seed + 3 + itemDelta),
-                mediaEpoch: .init(rawValue: seed + 4 + mediaDelta),
-                publicationParticipantID: .init(rawValue: seed + 5 + participantDelta),
-                renditionIdentity: .init(rawValue: seed + 6 + renditionDelta)
-            )
-        case .audioOnly:
-            return .audioOnly(
-                outputLifecycleEpoch: lifecycle,
-                selectionTransactionIdentity: .init(rawValue: seed + 7 + selectionDelta),
-                candidateTicket: .init(rawValue: seed + 8 + candidateDelta),
-                itemGeneration: .init(rawValue: seed + 3 + itemDelta),
-                mediaEpoch: .init(rawValue: seed + 4 + mediaDelta),
-                publicationParticipantID: .init(rawValue: seed + 5 + participantDelta),
-                renditionIdentity: .init(rawValue: seed + 6 + renditionDelta)
-            )
-        }
-    }
-
-    private static func makeControlExecutor() -> PlaybackControlExecutor {
-        PlaybackControlExecutor(
-            allocator: PlaybackIdentityAllocator(),
-            applyIngress: { _ in .applied },
-            applyTerminalIngress: { _ in },
-            applyOutputControl: { _, _ in .rejected }
-        )
-    }
-}
-
-private final class Task16TimelineResetProbe: @unchecked Sendable {
-    let started = DispatchSemaphore(value: 0)
-    let completed = DispatchSemaphore(value: 0)
-    private let timeline: HLSTimelineCoordinator
-    private let tracks: DemuxTrackSet
-    private let lock = NSLock()
-    private var storedSucceeded = false
-
-    init(timeline: HLSTimelineCoordinator, tracks: DemuxTrackSet) {
-        self.timeline = timeline
-        self.tracks = tracks
-    }
-
-    var succeeded: Bool { lock.withLock { storedSucceeded } }
-
-    func run() {
-        started.signal()
-        let result = (try? timeline.consume(.discontinuity(tracks, reason: .timelineReset))) != nil
-        lock.withLock { storedSucceeded = result }
-        completed.signal()
+    func testWrongAACDescriptorDoesNotBecomeSourceConfigurationEvidence() throws {
+        let cookie = try AudioSpecificConfig.parse(Data([0x11, 0x90])).coreAudioMagicCookie
+        var wrongObjectType = cookie
+        wrongObjectType[7] = 0x6B
+        XCTAssertThrowsError(try FMP4CompressedAudioInspection.initialization(CompressedAudioMP4BoxBuilder.initialization(
+            entry: "mp4a", children: CompressedAudioMP4BoxBuilder.box("esds", Data(repeating: 0, count: 4) + wrongObjectType))))
     }
 }

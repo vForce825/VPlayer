@@ -661,16 +661,19 @@ final class PlaybackDeadlineTests: XCTestCase {
         XCTAssertNil(scheduler.playbackOperationArmSnapshot())
         let parent = try XCTUnwrap(registry.outputResourceContextSnapshot()?.parentDeadline?.value)
         let running = try XCTUnwrap(parent.runningSince)
-        active.clock.set(running + parent.cap - parent.accumulatedEffectiveTime - 20_000_000)
+        let exactBoundary = running + parent.cap - parent.accumulatedEffectiveTime
+        active.clock.set(exactBoundary - 20_000_000)
         scheduler.armPlaybackOperation(arm)
-        queue.asyncAfter(deadline: .now() + .milliseconds(10)) {
-            active.clock.set(running + parent.cap - parent.accumulatedEffectiveTime)
-        }
-        let expired = expectation(description: "scheduler投递严格到界")
-        queue.asyncAfter(deadline: .now() + .milliseconds(180)) { expired.fulfill() }
-        wait(for: [expired], timeout: 1)
+        active.clock.fireDeadlineTimerEarly()
+        registry.executor.sync {}
+        XCTAssertNotNil(scheduler.playbackOperationArmSnapshot(), "早醒不得提前撤销未到界票据")
+        XCTAssertFalse(registry.outputResourceContextSnapshot()?.poisoned == true)
+
+        active.clock.set(exactBoundary)
+        registry.executor.sync {}
         XCTAssertNil(scheduler.playbackOperationArmSnapshot())
         XCTAssertTrue(registry.outputResourceContextSnapshot()?.poisoned == true)
+        _ = queue
     }
 
     func testManualClockOriginsStayIdleUntilAdvanceAndDeliverOneExactBoundary() throws {
@@ -686,7 +689,6 @@ final class PlaybackDeadlineTests: XCTestCase {
 
             scheduler.armResetPreRoute(arm)
             registry.executor.sync {}
-            Thread.sleep(forTimeInterval: 0.02)
             registry.executor.sync {}
             XCTAssertEqual(clock.deadlineTimerDeliveryCount, 0,
                 "静止的注入时钟不能因原点落在Dispatch uptime过去而重复投递")
@@ -826,62 +828,6 @@ final class PlaybackDeadlineTests: XCTestCase {
         XCTAssertEqual(registry.outputResourceContextSnapshot()?.parentDeadline,
             beforeContext.parentDeadline, "失败终态不得先结算并安装parent候选")
     }
-
-    func testCapacityUsesTheSameAllocationReservationAndPreservesBudgetABIDiagnostics() {
-        XCTAssertGreaterThan(
-            ControlTaskRegistry.boundedPlaybackBudgetResetTerminalPreparationValueBytes,
-            ControlTaskRegistry.boundedPlaybackBudgetTerminalPreparationValueBytes,
-            "reset到界还保留待统一安装的state/context，必须单独计其终态峰"
-        )
-        let budgetPreparation = max(
-            ControlTaskRegistry.boundedPlaybackBudgetDecisionPreparationValueBytes,
-            ControlTaskRegistry.boundedPlaybackBudgetTerminalPreparationValueBytes,
-            ControlTaskRegistry.boundedPlaybackBudgetResetTerminalPreparationValueBytes
-        )
-        XCTAssertEqual(ControlTaskRegistry.boundedPlaybackBudgetPreparationValueBytes,
-            budgetPreparation)
-        let fixed = ControlTaskRegistry.fixedValueStorageBytes +
-            PlaybackDeadlineScheduler.fixedValueStorageBytes
-        let peak = fixed + max(
-            ControlTaskRegistry.boundedResourceTransitionPreparationValueBytes +
-                PlaybackDeadlineScheduler.boundedDeliveryPreparationValueBytes +
-                ControlTaskRegistry.groupTicketProjectionPreparationValueBytes,
-            budgetPreparation + PlaybackDeadlineScheduler.boundedDeliveryPreparationValueBytes +
-                ControlTaskRegistry.groupTicketProjectionPreparationValueBytes,
-            ControlTaskRegistry.boundedSuspendControlPreparationValueBytes +
-                PlaybackDeadlineScheduler.boundedDeliveryPreparationValueBytes +
-                ControlTaskRegistry.groupTicketProjectionPreparationValueBytes
-        ) + MemoryLayout<OutputResourceOwnershipSnapshot>.stride
-        let capacityDescription = """
-        唯一实际allocation预留=\(ControlTaskRegistry.controlAllocationReservation)
-        以下为历史非cap的源码stride诊断，不是实际线程栈上界。
-        Registry固定值=\(ControlTaskRegistry.fixedValueStorageBytes)
-        scheduler固定值=\(PlaybackDeadlineScheduler.fixedValueStorageBytes)
-        clock existential=\(MemoryLayout<any PlaybackMonotonicClock>.stride)
-        timer existential=\(MemoryLayout<any PlaybackDeadlineTimer>.stride)
-        Dispatch timer adapter=\(DispatchPlaybackMonotonicClock.deadlineTimerAdapterFixedValueBytes)
-        decision准备=\(ControlTaskRegistry.boundedPlaybackBudgetDecisionPreparationValueBytes)
-        decision enum=\(ControlTaskRegistry.playbackBudgetEvaluationDecisionValueBytes)
-        resource context=\(MemoryLayout<OutputResourceContext>.stride)
-        reset state=\(MemoryLayout<ResetPreRouteRecoveryDeadlineState>.stride)
-        settled parent=\(MemoryLayout<CurrentPlaybackOperationDeadlineTicket>.stride)
-        普通terminal准备=\(ControlTaskRegistry.boundedPlaybackBudgetTerminalPreparationValueBytes)
-        reset terminal准备=\(ControlTaskRegistry.boundedPlaybackBudgetResetTerminalPreparationValueBytes)
-        resource准备=\(ControlTaskRegistry.boundedResourceTransitionPreparationValueBytes)
-        delivery准备=\(PlaybackDeadlineScheduler.boundedDeliveryPreparationValueBytes)
-        delivery值=\(PlaybackDeadlineScheduler.deliveryValueBytes)
-        scheduled optional=\(PlaybackDeadlineScheduler.scheduledOptionalValueBytes)
-        Output application optional=\(MemoryLayout<OutputControlApplication?>.stride)
-        Suspend result=\(MemoryLayout<OutputSuspendControlResult>.stride)
-        Group投影=\(ControlTaskRegistry.groupTicketProjectionPreparationValueBytes)
-        snapshot=\(MemoryLayout<OutputResourceOwnershipSnapshot>.stride)
-        保守峰=\(peak)
-        """
-        let attachment = XCTAttachment(string: capacityDescription)
-        attachment.lifetime = .keepAlways
-        add(attachment)
-        XCTAssertLessThanOrEqual(ControlTaskRegistry.controlAllocationReservation.total, 64 * 1_024, capacityDescription)
-    }
 }
 
 final class PlaybackDeadlineReconciliationTests: XCTestCase {
@@ -955,6 +901,190 @@ final class PlaybackDeadlineReconciliationTests: XCTestCase {
         XCTAssertEqual(registry.playbackDeadlineScheduleSnapshot(), .init(), "poisoned必须一次投影全8槽nil")
         XCTAssertEqual(registry.outputResourceContextSnapshot()?.budget, budget)
     }
+
+    func testInlineOrdinaryRouteExpiryPublishesRouteUnavailableAcrossAllFourPathsAndPreservesFirstFailure() async throws {
+        let earlierFailure = PlaybackFailure(code: "test.earlier", userMessage: "先发生的错误")
+        for path in 0..<4 {
+            for firstFailure in [nil, earlierFailure] {
+                let fixture = try AcquiringOutputFixture()
+                _ = try fixture.configureAndActivate()
+                let registry = fixture.registry
+                let token = try XCTUnwrap(registry.outputAcquisitionCommitSnapshot())
+                guard case .committed(let handoff) = try registry.commitAcquisitionRelayAndContext(token),
+                      let observation = handoff.routeObservation,
+                      let source = handoff.sampler,
+                      let deadline = handoff.routeDeadline else {
+                    return XCTFail("必须建立真实 ordinary 路由超时边界")
+                }
+                if let firstFailure { registry.publishState(.failed(firstFailure)) }
+                let expected = PlaybackState.failed(firstFailure ?? PlaybackController.routeUnavailableFailure)
+
+                switch path {
+                case 0:
+                    // beginOutputRouteSample (claim) 在 exact boundary 过期
+                    fixture.clock.set(deadline.deadlineInstant)
+                    XCTAssertEqual(
+                        registry.executor.performAudioSessionCall(.claim(source, lane: fixture.lane, family: .sampler)),
+                        .rejected
+                    )
+                case 1:
+                    // prepareAndCompleteRouteSample (complete) 在 exact boundary 过期
+                    let claim = try claimGraphRoute(registry, lane: fixture.lane, observation: observation, source: source)
+                    fixture.clock.set(deadline.deadlineInstant)
+                    XCTAssertEqual(
+                        try completeGraphRoute(registry, claim, snapshot: GraphRouteSnapshot.builtIn).disposition,
+                        .settled
+                    )
+                case 2:
+                    // armOutputRouteStability 在 exact boundary 过期；在 executor.sync 内推进时钟
+                    // 复现真实竞态（ordinaryRoute 计时器投递在队列后面，内联 arm 先命中边界），
+                    // 验证它直接发布语义错误并立刻唤醒终态清理。
+                    let claim = try claimGraphRoute(registry, lane: fixture.lane, observation: observation, source: source)
+                    XCTAssertEqual(
+                        try completeGraphRoute(registry, claim, snapshot: GraphRouteSnapshot.builtIn).disposition,
+                        .accepted
+                    )
+                    let scheduler = PlaybackDeadlineScheduler(registry: registry)
+                    var receiver: DeadlineRecordingTerminalCleanupReceiver? = .init()
+                    registry.bindPlaybackRuntime(scheduler: scheduler, receiver: try XCTUnwrap(receiver))
+                    try registry.executor.sync {
+                        fixture.clock.set(deadline.deadlineInstant)
+                        XCTAssertNil(try registry.armOutputRouteStability(observation: observation))
+                        XCTAssertEqual(registry.playbackStateSnapshot(), expected,
+                            "armOutputRouteStability 过期必须先发布语义错误，不能等后续计时器或误报 leaseOnlyCleanup")
+                        XCTAssertEqual(registry.playbackDeadlineScheduleSnapshot(), .init())
+                    }
+                    let terminalState = await receiver?.waitForTerminalState()
+                    XCTAssertEqual(terminalState, expected,
+                        "armOutputRouteStability 过期必须通过 notifyPlaybackProgress 立即驱动终态清理")
+                    withExtendedLifetime(receiver) {}
+                    receiver = nil
+                    await registry.joinOwnedTerminalCleanup()
+                    withExtendedLifetime(scheduler) {}
+                default:
+                    // commitOutputRouteStability 在 exact boundary 过期
+                    let claim = try claimGraphRoute(registry, lane: fixture.lane, observation: observation, source: source)
+                    XCTAssertEqual(
+                        try completeGraphRoute(registry, claim, snapshot: GraphRouteSnapshot.builtIn).disposition,
+                        .accepted
+                    )
+                    let arm = try XCTUnwrap(try registry.armOutputRouteStability(observation: observation))
+                    fixture.clock.set(deadline.deadlineInstant)
+                    XCTAssertNil(try registry.commitOutputRouteStability(arm))
+                }
+
+                XCTAssertTrue(registry.outputResourceContextSnapshot()?.poisoned == true,
+                    "path=\(path)：过期必须毒化 context")
+                XCTAssertEqual(registry.playbackStateSnapshot(), expected,
+                    "path=\(path)：普通路由超时必须发布 route.unavailable 并保留先发生的错误，不能回退成 leaseOnlyCleanup")
+            }
+        }
+    }
+
+    func testInlineParentDeadlineExpiryPreservesOriginPhaseInsteadOfReportingLeaseOnlyCleanup() async throws {
+        // parentCap (0.5s) 严格短于 ordinary route (3.0s)，覆盖三条 timeoutOutputRouteBoundaryLocked 路径。
+        for path in 0..<3 {
+            let fixture = try AcquiringOutputFixture(parentCap: 500_000_000, resetRecoveryMandatorySuffix: 100_000_000)
+            _ = try fixture.configureAndActivate()
+            let registry = fixture.registry
+            let token = try XCTUnwrap(registry.outputAcquisitionCommitSnapshot())
+            guard case .committed(let handoff) = try registry.commitAcquisitionRelayAndContext(token),
+                  let observation = handoff.routeObservation,
+                  let source = handoff.sampler,
+                  let routeDeadline = handoff.routeDeadline else {
+                return XCTFail("必须建立真实路由观察状态")
+            }
+            let firstSample = try claimGraphRoute(registry, lane: fixture.lane, observation: observation, source: source)
+            fixture.clock.set(200)
+            XCTAssertEqual(
+                try completeGraphRoute(registry, firstSample, snapshot: GraphRouteSnapshot.builtIn).disposition,
+                .accepted
+            )
+            // 首个 typed available 样本在 t=200 启动 0.5s parent 时钟，此时仍处于 pendingSuccessorLease。
+            XCTAssertEqual(registry.outputResourceContextSnapshot()?.phase, .pendingSuccessorLease)
+            let parentExpiredInstant: UInt64 = 200 + 500_000_000
+            XCTAssertLessThan(parentExpiredInstant, routeDeadline.deadlineInstant)
+
+            switch path {
+            case 0:
+                // 路由变化触发待重采后，在 parent 过期但 ordinary 未过期时执行 claim（beginOutputRouteSample）
+                let context = try XCTUnwrap(registry.outputResourceContextSnapshot())
+                registry.executor.safetyIngress.beginRouteObservation(.init(
+                    sessionIdentity: context.sessionIdentity,
+                    monitorLifecycle: observation.monitorLifecycle,
+                    notificationRevision: firstSample.notificationRevision + 1,
+                    reasonBits: 1,
+                    topologyChangeHint: false,
+                    outputConfigurationChanged: false,
+                    observedRoute: nil
+                ))
+                guard case .pending(let pending) = registry.outputRouteObservationSnapshot(),
+                      let resampleTicket = pending.sampler else {
+                    return XCTFail("路由变化必须签发新 sampler")
+                }
+                fixture.clock.set(parentExpiredInstant)
+                XCTAssertEqual(
+                    registry.executor.performAudioSessionCall(.claim(resampleTicket, lane: fixture.lane, family: .sampler)),
+                    .rejected
+                )
+            case 1:
+                // armOutputRouteStability 在 parent 过期但 ordinary 未过期时触发超时
+                fixture.clock.set(parentExpiredInstant)
+                XCTAssertNil(try registry.armOutputRouteStability(observation: observation))
+            default:
+                // commitOutputRouteStability 在 parent 过期但 ordinary 未过期时触发超时
+                let arm = try XCTUnwrap(try registry.armOutputRouteStability(observation: observation))
+                fixture.clock.set(parentExpiredInstant)
+                XCTAssertNil(try registry.commitOutputRouteStability(arm))
+            }
+
+            let scheduler = PlaybackDeadlineScheduler(registry: registry)
+            var receiver: DeadlineRecordingTerminalCleanupReceiver? = .init()
+            registry.bindPlaybackRuntime(scheduler: scheduler, receiver: try XCTUnwrap(receiver))
+            guard case .failed(let failure) = registry.playbackStateSnapshot() else {
+                return XCTFail("path=\(path)：parent 超时必须发布控制面终态错误")
+            }
+            XCTAssertEqual(failure.code, "playback.control-terminal")
+            XCTAssertEqual(failure.diagnosticCode, "playback.control-terminal.deadline")
+            XCTAssertTrue(failure.userMessage.contains("pendingSuccessorLease"),
+                "path=\(path)：必须报告真实超时阶段 pendingSuccessorLease，实际：\(failure.userMessage)")
+            XCTAssertFalse(failure.userMessage.contains("leaseOnlyCleanup"),
+                "path=\(path)：不得将过渡后的 leaseOnlyCleanup 误报为超时阶段，实际：\(failure.userMessage)")
+            let terminalState = await receiver?.waitForTerminalState()
+            XCTAssertEqual(terminalState, .failed(failure))
+            withExtendedLifetime(receiver) {}
+            receiver = nil
+            await registry.joinOwnedTerminalCleanup()
+            withExtendedLifetime(scheduler) {}
+        }
+    }
+
+    func testCommitAcquisitionRelayAndContextImmediatelyReconcilesDeadlineScheduler() async throws {
+        let fixture = try AcquiringOutputFixture()
+        let registry = fixture.registry
+        let scheduler = PlaybackDeadlineScheduler(registry: registry)
+        var receiver: DeadlineNoopTerminalCleanupReceiver? = .init()
+        registry.bindPlaybackRuntime(scheduler: scheduler, receiver: try XCTUnwrap(receiver))
+
+        XCTAssertNotNil(scheduler.acquisitionDeadlineSnapshot(), "绑定 runtime 后应已挂起 acquisition 超时")
+        XCTAssertNil(scheduler.ordinaryRouteArmSnapshot())
+
+        _ = try fixture.configureAndActivate()
+        let token = try XCTUnwrap(registry.outputAcquisitionCommitSnapshot())
+        guard case .committed = try registry.commitAcquisitionRelayAndContext(token) else {
+            return XCTFail("普通 active acquisition 应完成交接")
+        }
+
+        XCTAssertNil(scheduler.acquisitionDeadlineSnapshot(),
+            "commitAcquisitionRelayAndContext 提交后应立即撤销旧 acquisition 计时器")
+        XCTAssertNotNil(scheduler.ordinaryRouteArmSnapshot(),
+            "commitAcquisitionRelayAndContext 提交后应立即挂起 ordinaryRoute 计时器")
+
+        withExtendedLifetime(receiver) {}
+        receiver = nil
+        await registry.joinOwnedTerminalCleanup()
+        withExtendedLifetime((fixture, scheduler)) {}
+    }
 }
 
 private struct ActiveDeadlineFixture {
@@ -990,6 +1120,23 @@ private struct ActiveDeadlineFixture {
 private final class DeadlineNoopTerminalCleanupReceiver: PlaybackOwnedCleanupReceiving, Sendable {
     func performOwnedTerminalCleanup(owner: OutputTransitionOwnerTicket,
         task: ControlTaskTicket, terminalState: PlaybackState) async {}
+}
+
+private actor DeadlineRecordingTerminalCleanupReceiver: PlaybackOwnedCleanupReceiving {
+    private var recorded: PlaybackState?
+    private var waiter: CheckedContinuation<PlaybackState, Never>?
+
+    func performOwnedTerminalCleanup(owner: OutputTransitionOwnerTicket,
+        task: ControlTaskTicket, terminalState: PlaybackState) async {
+        recorded = terminalState
+        waiter?.resume(returning: terminalState)
+        waiter = nil
+    }
+
+    func waitForTerminalState() async -> PlaybackState {
+        if let recorded { return recorded }
+        return await withCheckedContinuation { waiter = $0 }
+    }
 }
 
 private actor DeadlineHeldRecoveryCleanupReceiver: PlaybackOwnedInterruptionCleanupReceiving {

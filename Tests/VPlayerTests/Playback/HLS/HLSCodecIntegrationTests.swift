@@ -394,13 +394,18 @@ enum HLSCodecFixtureRunner {
 
     private static func runProgressiveAAC() async throws -> HLSCodecFixtureRunnerResult {
         let url = try FixtureLoader.url("progressive-h264-aac.ts")
-        let server = try LoopbackHTTPFixtureServer(fileURL: url)
-        defer { server.stop() }
-
+        let server = try NativeHLSHTTPFixture(fileURL: url)
+        var failure: (any Error)?
         let collector = DemuxAudioCollector()
-        let demuxer = FFmpegDemuxer()
-        try demuxer.start(url: server.sourceURL, sink: collector.record)
-        await collector.wait()
+        do {
+            let demuxer = FFmpegDemuxer()
+            try demuxer.start(url: server.url("/fixture.ts"), sink: collector.record)
+            await collector.wait()
+        } catch {
+            failure = error
+        }
+        await server.close()
+        if let failure { throw failure }
 
         guard !collector.packets.isEmpty else { throw RunnerError.decodeFailed }
         let decoder = try FFmpegPCMAudioDecoder(codec: .aac, extradata: Data([0x11, 0x90]))
@@ -454,13 +459,18 @@ enum HLSCodecFixtureRunner {
 
     private static func runInterlacedMP2() async throws -> HLSCodecFixtureRunnerResult {
         let url = try FixtureLoader.url("interlaced-h264-mp2.ts")
-        let server = try LoopbackHTTPFixtureServer(fileURL: url)
-        defer { server.stop() }
-
+        let server = try NativeHLSHTTPFixture(fileURL: url)
+        var failure: (any Error)?
         let collector = DemuxAudioCollector()
-        let demuxer = FFmpegDemuxer()
-        try demuxer.start(url: server.sourceURL, sink: collector.record)
-        await collector.wait()
+        do {
+            let demuxer = FFmpegDemuxer()
+            try demuxer.start(url: server.url("/fixture.ts"), sink: collector.record)
+            await collector.wait()
+        } catch {
+            failure = error
+        }
+        await server.close()
+        if let failure { throw failure }
 
         guard !collector.packets.isEmpty else { throw RunnerError.decodeFailed }
         let decoder = try FFmpegPCMAudioDecoder(codec: .mp2, extradata: Data())
@@ -617,70 +627,6 @@ enum HLSCodecFixtureRunner {
     }
 }
 
-private final class LoopbackHTTPFixtureServer: @unchecked Sendable {
-    private let listener: NWListener
-    private let queue = DispatchQueue(label: "org.vplayer.tests.loopback-fixture-http")
-    private let payload: Data
-    let sourceURL: URL
-
-    init(fileURL: URL) throws {
-        payload = try Data(contentsOf: fileURL)
-        let parameters = NWParameters.tcp
-        parameters.allowLocalEndpointReuse = true
-        parameters.requiredLocalEndpoint = .hostPort(
-            host: .ipv4(IPv4Address("127.0.0.1")!),
-            port: .any
-        )
-        listener = try NWListener(using: parameters, on: .any)
-
-        let ready = DispatchSemaphore(value: 0)
-        listener.stateUpdateHandler = { state in
-            switch state {
-            case .ready, .failed, .cancelled:
-                ready.signal()
-            default:
-                break
-            }
-        }
-        let bytes = payload
-        listener.newConnectionHandler = { connection in
-            connection.start(queue: DispatchQueue.global(qos: .userInitiated))
-            connection.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1_024) {
-                _, _, _, _ in
-                let header = Data((
-                    "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\n" +
-                    "Content-Length: \(bytes.count)\r\nConnection: close\r\n\r\n"
-                ).utf8)
-                connection.send(content: header, completion: .contentProcessed { error in
-                    guard error == nil else {
-                        connection.cancel()
-                        return
-                    }
-                    connection.send(content: bytes, isComplete: true, completion: .contentProcessed { _ in
-                        connection.cancel()
-                    })
-                })
-            }
-        }
-        listener.start(queue: queue)
-        guard ready.wait(timeout: .now() + 5) == .success,
-              let port = listener.port,
-              let url = URL(string: "http://127.0.0.1:\(port.rawValue)/fixture.ts") else {
-            listener.cancel()
-            throw NSError(
-                domain: "LoopbackHTTPFixtureServer",
-                code: 1,
-                userInfo: [NSLocalizedDescriptionKey: "Loopback HTTP server failed to start"]
-            )
-        }
-        sourceURL = url
-    }
-
-    func stop() {
-        listener.cancel()
-    }
-}
-
 private final class DemuxAudioCollector: @unchecked Sendable {
     private let lock = NSLock()
     var audioTrack: AudioTrackDescriptor?
@@ -778,7 +724,7 @@ final class HLSCodecIntegrationTests: XCTestCase {
         }
 
         // 2. Channel layout drift across frames in aggregation rejected with invariantDrift
-        let harness = try Task16EAC3Harness(ownerSeed: 9_900)
+        let harness = try EAC3AssemblerHarness(ownerSeed: 9_900)
         let assembler = EAC3AccessUnitAssembler(
             coordinator: harness.coordinator,
             authorization: try harness.makeAuthorization(),

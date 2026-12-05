@@ -60,12 +60,14 @@ cleanup_generated_check() {
     unlink "$temporary/VPlayer.xcodeproj/project.xcworkspace/contents.xcworkspacedata"
   test ! -e "$temporary/VPlayer.xcodeproj/xcshareddata/xcschemes/VPlayer.xcscheme" || \
     unlink "$temporary/VPlayer.xcodeproj/xcshareddata/xcschemes/VPlayer.xcscheme"
-  for scheme in VPlayerReleaseBoundaryTests VPlayerReleaseStartupTests VPlayerHLSAcceptance VPlayeriOS VPlayeriOSReleaseStartup VPlayerMacOS VPlayerMacOSHeadless; do
+  for scheme in VPlayerReleaseBoundaryTests VPlayerReleaseStartupTests VPlayerHLSAcceptance VPlayeriOS VPlayeriOSReleaseStartup VPlayerMacOS VPlayerMacOSHeadless VPlayerMacOSE2E; do
     test ! -e "$temporary/VPlayer.xcodeproj/xcshareddata/xcschemes/$scheme.xcscheme" || \
       unlink "$temporary/VPlayer.xcodeproj/xcshareddata/xcschemes/$scheme.xcscheme"
   done
   test ! -L "$temporary/VPlayerHLSAcceptance.xctestplan" || \
     unlink "$temporary/VPlayerHLSAcceptance.xctestplan"
+  test ! -L "$temporary/VPlayerE2E.xctestplan" || \
+    unlink "$temporary/VPlayerE2E.xctestplan"
   rmdir "$temporary/VPlayer.xcodeproj/project.xcworkspace" 2>/dev/null || true
   rmdir "$temporary/VPlayer.xcodeproj/xcshareddata/xcschemes" 2>/dev/null || true
   rmdir "$temporary/VPlayer.xcodeproj/xcshareddata" 2>/dev/null || true
@@ -81,6 +83,9 @@ cleanup_generated_check() {
 trap cleanup_generated_check EXIT
 
 ln -s "$repo/VPlayerHLSAcceptance.xctestplan" "$temporary/VPlayerHLSAcceptance.xctestplan"
+if [[ -e "$repo/VPlayerE2E.xctestplan" ]]; then
+  ln -s "$repo/VPlayerE2E.xctestplan" "$temporary/VPlayerE2E.xctestplan"
+fi
 for notice in LICENSE LICENSE.APPSTORE-EXCEPTION THIRD_PARTY_NOTICES; do
   ln -s "$repo/$notice" "$temporary/$notice"
 done

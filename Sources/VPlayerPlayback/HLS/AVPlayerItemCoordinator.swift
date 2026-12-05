@@ -1085,6 +1085,11 @@ final class AVPlayerItemCoordinator: PlaybackHLSProgressDeadlineReceiving {
     // owner; this alias is inside the coordinator's measured allocation.
     // The owner's weak cache must stay weak to avoid mapping -> owner -> mapping.
     private var preparedTimelineMapping: PlayerItemTimelineMappingAuthority?
+    #if DEBUG
+    var preparedTimelineMappingForTesting: PlayerItemTimelineMappingAuthority? {
+        preparedTimelineMapping
+    }
+    #endif
     // Inline in the existing measured 12 KiB coordinator root; no new owner,
     // receipt field, callback, wait slot, reservation, or renewable budget.
     private var pausedCursorBinding: AVPlayerPausedCursorBinding?

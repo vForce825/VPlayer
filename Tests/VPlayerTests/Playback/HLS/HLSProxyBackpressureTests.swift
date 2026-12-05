@@ -570,6 +570,202 @@ final class HLSProxyBackpressureTests: XCTestCase {
         // App window/lease assertions are strict; sampled process observations are not a hard SDK buffer bound.
         if let failure { throw failure }
     }
+
+    func testUpstream401And403EmitUnauthorizedFailureCallbackAndReleaseEnvelope() async throws {
+        for status in [401, 403] {
+            let origin = try await ProxyEdgeOriginServer.start { _, _ in
+                Data("HTTP/1.1 \(status) Denied\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
+            }
+            let failures = ProxyBackpressureFailureRecorder()
+            try await withEdgeProxy(url: origin.url("/protected.ts"), failure: failures.record) { proxy in
+                let client = URLSession(configuration: .ephemeral)
+                defer { client.invalidateAndCancel() }
+                let result = try await client.data(from: proxy.itemURL)
+                XCTAssertEqual((result.1 as? HTTPURLResponse)?.statusCode, 502)
+                XCTAssertEqual(failures.values, [.unauthorized], "HTTP \(status) must map to .unauthorized callback")
+            }
+            await origin.close()
+        }
+    }
+
+    func testUpstreamRedirectLimitCycleAndOversizedLocationAreRejected() async throws {
+        let origin = try await ProxyEdgeOriginServer.start { path, port in
+            if path.hasPrefix("/chain/") {
+                let hop = Int(path.dropFirst("/chain/".count)) ?? 0
+                if hop < 7 {
+                    return Data("HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:\(port)/chain/\(hop + 1)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
+                }
+                return Data("HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nDATA".utf8)
+            }
+            if path == "/cycle-a" {
+                return Data("HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:\(port)/cycle-b\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
+            }
+            if path == "/cycle-b" {
+                return Data("HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:\(port)/cycle-a\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
+            }
+            if path == "/huge-redirect" {
+                let huge = String(repeating: "a", count: 8_200)
+                return Data("HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:\(port)/\(huge)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
+            }
+            return Data("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
+        }
+        defer { Task { await origin.close() } }
+
+        for path in ["/chain/0", "/cycle-a", "/huge-redirect"] {
+            try await withEdgeProxy(url: origin.url(path)) { proxy in
+                let client = URLSession(configuration: .ephemeral)
+                defer { client.invalidateAndCancel() }
+                let result = try await client.data(from: proxy.itemURL)
+                XCTAssertEqual((result.1 as? HTTPURLResponse)?.statusCode, 502, "Invalid redirect scenario \(path) must fail with 502")
+            }
+        }
+    }
+
+    func testUpstreamInvalidContentRange206Mismatch416AndHEADNonEmptyBodyAreRejected() async throws {
+        let origin = try await ProxyEdgeOriginServer.start { path, _ in
+            switch path {
+            case "/bad-206-range":
+                return Data("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 2-11/100\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789".utf8)
+            case "/bad-206-length":
+                return Data("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-9/100\r\nContent-Length: 5\r\nConnection: close\r\n\r\n01234".utf8)
+            case "/bad-416-syntax":
+                return Data("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes 0-0/10\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
+            case "/bad-416-satisfied":
+                return Data("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */100\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
+            case "/bad-head-body":
+                return Data("HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nConnection: close\r\n\r\nUNEXPECTED-HEAD-BODY".utf8)
+            default:
+                return Data("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
+            }
+        }
+        defer { Task { await origin.close() } }
+
+        // 206 mismatched Content-Range, 206 Content-Length mismatch, 416 bad syntax, and 416 on satisfiable range.
+        for path in ["/bad-206-range", "/bad-206-length", "/bad-416-syntax", "/bad-416-satisfied"] {
+            try await withEdgeProxy(url: origin.url(path)) { proxy in
+                let client = URLSession(configuration: .ephemeral)
+                defer { client.invalidateAndCancel() }
+                var req = URLRequest(url: proxy.itemURL)
+                req.setValue("bytes=0-9", forHTTPHeaderField: "Range")
+                let result = try await client.data(for: req)
+                XCTAssertEqual((result.1 as? HTTPURLResponse)?.statusCode, 502, "Malformed upstream framing at \(path) must be rejected")
+            }
+        }
+
+        // HEAD response with unexpected body bytes must abort transfer and release envelope cleanly.
+        try await withEdgeProxy(url: origin.url("/bad-head-body")) { proxy in
+            let client = URLSession(configuration: .ephemeral)
+            defer { client.invalidateAndCancel() }
+            var head = URLRequest(url: proxy.itemURL)
+            head.httpMethod = "HEAD"
+            _ = try? await client.data(for: head)
+        }
+    }
+
+    private func withEdgeProxy(
+        url: URL,
+        failure: @escaping @Sendable (HLSSourceError) -> Void = { _ in },
+        operation: (HLSProxySession) async throws -> Void
+    ) async throws {
+        let context = try sourceContext(url: url)
+        let transport = SourceTestTransport(responses: [context.entryURL: .init(responseURL: context.entryURL,
+            data: Data([0x47, 0x00]), completeness: .prefix)])
+        let resolver = URLSessionPlaybackSourceResolver(transport: transport)
+        let source = try await resolver.resolve(context, reason: .initial)
+        let owner = try XCTUnwrap(context.owner)
+        let proxy = try await HLSByteProxy.start(source: source,
+            lifecycle: .init(backendIdentity: owner.backendIdentity, outputNonce: owner.outputLifecycleNonce),
+            resolver: resolver, failure: failure)
+        var testError: (any Error)?
+        do { try await operation(proxy) } catch { testError = error }
+        await resolver.invalidate()
+        let joined = await proxy.retire()
+        XCTAssertTrue(joined)
+        XCTAssertEqual(proxy.admissionUsage.bytes, 128 * 1_024)
+        XCTAssertEqual(proxy.admissionUsage.transfers, 0)
+        XCTAssertEqual(proxy.admissionUsage.connections, 0)
+        XCTAssertEqual(proxy.observedIO.readWindows, 0)
+        XCTAssertEqual(proxy.observedIO.pendingSendAliases, 0)
+        if let testError { throw testError }
+    }
+}
+
+private final class ProxyBackpressureFailureRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: [HLSSourceError] = []
+    var values: [HLSSourceError] { lock.withLock { stored } }
+    func record(_ error: HLSSourceError) { lock.withLock { stored.append(error) } }
+}
+
+private final class ProxyEdgeOriginServer: @unchecked Sendable {
+    private let listener: NWListener
+    private let queue = DispatchQueue(label: "org.vplayer.tests.proxy-edge-origin")
+    private let responder: @Sendable (String, UInt16) -> Data
+    private let lock = NSLock()
+    private var port: UInt16 = 0
+    private var startup: CheckedContinuation<Void, any Error>?
+
+    private init(responder: @escaping @Sendable (String, UInt16) -> Data) throws {
+        self.responder = responder
+        let params = NWParameters.tcp
+        params.allowLocalEndpointReuse = true
+        params.requiredLocalEndpoint = .hostPort(host: .ipv4(IPv4Address("127.0.0.1")!), port: .any)
+        listener = try NWListener(using: params)
+    }
+
+    static func start(responder: @escaping @Sendable (String, UInt16) -> Data) async throws -> ProxyEdgeOriginServer {
+        let server = try ProxyEdgeOriginServer(responder: responder)
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+            server.lock.withLock { server.startup = continuation }
+            server.listener.newConnectionHandler = { [weak server] conn in server?.handle(conn) }
+            server.listener.stateUpdateHandler = { [weak server] state in
+                guard let server else { return }
+                switch state {
+                case .ready:
+                    let pending = server.lock.withLock { () -> CheckedContinuation<Void, any Error>? in
+                        guard let p = server.listener.port else { return nil }
+                        server.port = p.rawValue
+                        defer { server.startup = nil }
+                        return server.startup
+                    }
+                    pending?.resume()
+                case .failed(let err):
+                    let pending = server.lock.withLock { () -> CheckedContinuation<Void, any Error>? in
+                        defer { server.startup = nil }
+                        return server.startup
+                    }
+                    pending?.resume(throwing: err)
+                default: break
+                }
+            }
+            server.listener.start(queue: server.queue)
+        }
+        return server
+    }
+
+    func url(_ path: String) -> URL {
+        let p = lock.withLock { port }
+        return URL(string: "http://127.0.0.1:\(p)\(path)")!
+    }
+
+    private func handle(_ conn: NWConnection) {
+        conn.start(queue: queue)
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 16 * 1_024) { [weak self] data, _, _, _ in
+            guard let self else { conn.cancel(); return }
+            let text = String(decoding: data ?? Data(), as: UTF8.self)
+            let firstLine = text.split(separator: "\r\n", maxSplits: 1).first ?? ""
+            let parts = firstLine.split(separator: " ")
+            let path = parts.count >= 2 ? String(parts[1]) : "/"
+            let p = self.lock.withLock { self.port }
+            let reply = self.responder(path, p)
+            conn.send(content: reply, completion: .contentProcessed { _ in conn.cancel() })
+        }
+    }
+
+    func close() async {
+        listener.cancel()
+        await withCheckedContinuation { continuation in queue.async { continuation.resume() } }
+    }
 }
 
 private final class SlowProxySocket: @unchecked Sendable {

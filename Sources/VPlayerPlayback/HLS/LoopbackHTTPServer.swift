@@ -2516,6 +2516,26 @@ final class LoopbackHTTPServer: @unchecked Sendable {
         listener.cancel()
     }
 
+#if DEBUG
+    enum TestingEventHookKind: CaseIterable {
+        case publication
+        case completedResource
+        case renditionSelection
+        case timelineFailure
+    }
+
+    func installedEventHookAliasForTesting(_ kind: TestingEventHookKind) -> Any? {
+        queueSync {
+            switch kind {
+            case .publication: return publicationEventHandler
+            case .completedResource: return completedResourceEventHandler
+            case .renditionSelection: return renditionSelectionEventHandler
+            case .timelineFailure: return timelineFailureEventHandler
+            }
+        }
+    }
+#endif
+
     fileprivate var configuredBodyChunkBytes: Int {
         min(64 * 1_024, max(1, testing?.bodyChunkBytes ?? 64 * 1_024))
     }

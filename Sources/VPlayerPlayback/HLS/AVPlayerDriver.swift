@@ -771,6 +771,11 @@ final class SystemAVPlayerDriver: AVPlayerDriving, PlaybackNaturalEndDeadlineRec
     private let logReader: any AVPlayerLogReading
     private var systemAudioTransitionInFlight = false
     private var pausedResumeCallbackPool: AVPlayerSDKCallbackCreditPool?
+    #if DEBUG
+    var pausedResumeCallbackPoolForTesting: AVPlayerSDKCallbackCreditPool? {
+        pausedResumeCallbackPool
+    }
+    #endif
     private var endpointObserver: NSObjectProtocol?
     private var endpointStabilityDeadline: UUID?
     private var endpointObservationIdentity: UUID?

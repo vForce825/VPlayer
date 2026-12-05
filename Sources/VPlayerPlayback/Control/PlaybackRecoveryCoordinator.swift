@@ -16,6 +16,10 @@ public final class PlaybackRecoveryCoordinator: @unchecked Sendable {
 
     public typealias WatchdogRecoveryHandler = @Sendable (HLSPlaybackWatchdog.TriggerReason, UInt64) async -> Void
     private var watchdogRecoveryHandler: WatchdogRecoveryHandler?
+    #if DEBUG
+    typealias RouteUnavailableWaiter = @Sendable (UInt64) async throws -> Void
+    private var debugRouteUnavailableWaiter: RouteUnavailableWaiter?
+    #endif
 
     public let resetRecovery: MediaServicesResetRecovery
 
@@ -124,7 +128,15 @@ public final class PlaybackRecoveryCoordinator: @unchecked Sendable {
 
             let t = Task {
                 // 3.0 秒等待窗口（若在此期间收到新的有效 route commit，本任务会被 cancel）
+                #if DEBUG
+                if let waiter = self.lock.withLock({ self.debugRouteUnavailableWaiter }) {
+                    try? await waiter(3_000_000_000)
+                } else {
+                    try? await Task.sleep(nanoseconds: 3_000_000_000)
+                }
+                #else
                 try? await Task.sleep(nanoseconds: 3_000_000_000)
+                #endif
 
                 guard !Task.isCancelled else { return }
                 guard self.isCurrentRouteUnavailableNonce(nonce) else { return }
@@ -158,4 +170,26 @@ public final class PlaybackRecoveryCoordinator: @unchecked Sendable {
     public func isCurrentRouteUnavailableNonce(_ nonce: UInt64) -> Bool {
         lock.withLock { currentRouteUnavailableNonce == nonce }
     }
+
+    #if DEBUG
+    func setDebugRouteUnavailableWaiter(_ waiter: RouteUnavailableWaiter?) {
+        lock.withLock { debugRouteUnavailableWaiter = waiter }
+    }
+
+    var debugCurrentRecoveryNonce: UInt64 {
+        lock.withLock { currentRecoveryNonce }
+    }
+
+    var debugCurrentRouteUnavailableNonce: UInt64 {
+        lock.withLock { currentRouteUnavailableNonce }
+    }
+
+    var debugHasActiveRecoveryTask: Bool {
+        lock.withLock { activeRecoveryTask != nil }
+    }
+
+    var debugHasActiveRouteUnavailableTask: Bool {
+        lock.withLock { routeUnavailableTask != nil }
+    }
+    #endif
 }

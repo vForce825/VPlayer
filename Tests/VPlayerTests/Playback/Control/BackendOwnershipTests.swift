@@ -241,7 +241,6 @@ final class TrackingPlaybackBackend: PlaybackBackend,
 
 final class HarnessBackendFactory: PlaybackBackendFactory, @unchecked Sendable {
     weak var harness: BackendOwnershipTestHarness?
-    var delayNanoseconds: UInt64 = 0
     var onMakeBackendStarted: (@Sendable () -> Void)?
     var configureBackend: (@Sendable (TrackingPlaybackBackend) -> Void)?
     private let lock = NSLock()
@@ -291,9 +290,6 @@ final class HarnessBackendFactory: PlaybackBackendFactory, @unchecked Sendable {
             }
         } else {
             onMakeBackendStarted?()
-        }
-        if delayNanoseconds > 0 {
-            try? await Task.sleep(nanoseconds: delayNanoseconds)
         }
         let backend = TrackingPlaybackBackend(identity: identity, kind: kind, harness: harness)
         lock.withLock { eventSinks[identity] = eventSink }
@@ -419,15 +415,12 @@ final class BackendOwnershipTestHarness: @unchecked Sendable {
     }
 
     func waitForAudibleSuccessor(timeout: Duration = .seconds(3)) async throws {
-        let deadline = ContinuousClock.now + timeout
-        while ContinuousClock.now < deadline {
+        let satisfied = await waitForControlCondition(timeout: timeout, registry: registry) { [self] in
             let context = registry.outputResourceContextSnapshot()
-            if currentAudibleOutputs == 1, context?.phase == .installed,
-               context?.owner == nil, context?.prepared == true {
-                return
-            }
-            try await Task.sleep(for: .milliseconds(5))
+            return currentAudibleOutputs == 1 && context?.phase == .installed
+                && context?.owner == nil && context?.prepared == true
         }
+        if satisfied { return }
         let context = String(describing: registry.outputResourceContextSnapshot())
         let route = String(describing: registry.outputRouteObservationSnapshot())
         XCTFail("有界等待后继真实 activation 超时；context=\(context)；route=\(route)")
@@ -508,13 +501,10 @@ final class BackendOwnershipTests: XCTestCase {
     private func waitForHLSFailureCondition(
         _ condition: () async -> Bool
     ) async throws {
-        let deadline = ContinuousClock.now + .seconds(3)
-        while !(await condition()) {
-            if ContinuousClock.now >= deadline {
-                XCTFail("HLS 错误传播的有界状态等待超时")
-                throw NSError(domain: "HLSFailureRegressionTimeout", code: 1)
-            }
-            try await Task.sleep(for: .milliseconds(5))
+        let satisfied = await waitForControlCondition(timeout: .seconds(3), condition)
+        if !satisfied {
+            XCTFail("HLS 错误传播的有界状态等待超时")
+            throw NSError(domain: "HLSFailureRegressionTimeout", code: 1)
         }
     }
 
@@ -576,7 +566,9 @@ final class BackendOwnershipTests: XCTestCase {
         let stopTask = Task {
             await harness.controller.stop()
         }
-        try await Task.sleep(nanoseconds: 10_000_000)
+        await requireControlCondition("stop must cancel active admission before confirming old retirement", registry: harness.registry) {
+            harness.registry.playbackRequestAdmissionSnapshot() == nil
+        }
         harness.confirmOldStopAndRetirement()
         _ = await stopTask.result
         await harness.drain()
@@ -611,8 +603,7 @@ final class BackendOwnershipTests: XCTestCase {
             title: "Test 1"
         )
         
-        factory.holdCreation = controlled
-        factory.delayNanoseconds = controlled ? 0 : 100_000_000
+        factory.holdCreation = true
         factory.configureBackend = { backend in
             backend.configureRetirement(required: true, result: retirementResult)
         }
@@ -627,14 +618,16 @@ final class BackendOwnershipTests: XCTestCase {
         await fulfillment(of: [backendStarted], timeout: 5.0)
         if controlled {
             let stopTask = Task { await controller.stop() }
-            let stopInstalled = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            await requireControlCondition("stop owner must install before releasing late factory", registry: registry) {
                 registry.outputResourceContextSnapshot()?.owner?.reason == .stop
-            }, object: nil)
-            await fulfillment(of: [stopInstalled], timeout: 5)
+            }
             factory.releaseCreation()
             await stopTask.value
         } else {
-            await controller.stop()
+            let stopTask = Task { await controller.stop() }
+            await controlExecutorFence(registry)
+            factory.releaseCreation()
+            await stopTask.value
         }
         
         _ = await playTask.result
@@ -858,5 +851,101 @@ final class BackendOwnershipTests: XCTestCase {
         XCTAssertNotEqual(nextStop.lifecycle, stop.lifecycle)
         XCTAssertEqual(try registry.advanceOutputCleanup(owner: nextOwner), nextStop.task,
             "新生命周期必须先调用自己的 suspend，不能继承旧退休要求跳过")
+    }
+
+    func testHLSResumePublishesPlayingWithoutSampleBufferReadyAndAllowsAnotherPause() async throws {
+        let harness = PlaybackRecoveryTestHarness()
+        await harness.playThroughHDMI()
+        await harness.switchToAirPlay()
+        let request = try XCTUnwrap(harness.currentRequest)
+        let backend = try XCTUnwrap(harness.createdBackends.last)
+        XCTAssertEqual(backend.kind, .hlsAVPlayer)
+        XCTAssertEqual(harness.currentState, .playing(request))
+        await harness.controller.setPaused(true)
+        XCTAssertEqual(harness.currentState, .paused(request))
+        await harness.controller.setPaused(false)
+        XCTAssertEqual(harness.currentState, .playing(request),
+            "HLS has no SampleBuffer ready event after successful activation")
+        await harness.controller.setPaused(true)
+        XCTAssertEqual(harness.currentState, .paused(request))
+        XCTAssertEqual(backend.activationCallCount, 2)
+        XCTAssertEqual(backend.suspendCallCount, 2)
+        await harness.stop()
+    }
+
+    func testPausedRouteRestorationRemainsActionableWithoutAutomaticActivation() async throws {
+        let harness = PlaybackRecoveryTestHarness()
+        await harness.playThroughHDMI()
+        let request = try XCTUnwrap(harness.currentRequest)
+        let backend = try XCTUnwrap(harness.createdBackends.first)
+        await harness.controller.setPaused(true)
+        XCTAssertEqual(harness.currentState, .paused(request))
+        let activationCount = backend.activationCallCount
+        await harness.switchToEmptyRoute()
+        await harness.switchToHDMI()
+        XCTAssertEqual(harness.currentState, .paused(request))
+        XCTAssertEqual(backend.activationCallCount, activationCount)
+        XCTAssertTrue(backend.isSuspendedSnapshot)
+        await harness.controller.setPaused(false)
+        XCTAssertEqual(backend.activationCallCount, activationCount + 1,
+            "The restored paused state must admit the user's explicit Resume")
+        await harness.stop()
+    }
+
+    func testFullRouteHotSwitchHDMIToAirPlayAndBackToHDMI() async throws {
+        let harness = PlaybackRecoveryTestHarness()
+        await harness.playThroughHDMI()
+        await harness.switchToAirPlay()
+        await harness.switchToHDMI()
+        XCTAssertEqual(harness.backendHistory, [.sampleBuffer, .hlsAVPlayer, .sampleBuffer])
+        XCTAssertEqual(harness.maximumPotentiallyAudibleOutputs, 1)
+        XCTAssertEqual(harness.categoryCallCount, 1)
+        XCTAssertEqual(harness.routeOnlyDeactivateCount, 0)
+        await harness.stop()
+    }
+
+    func testFiveRoundsRouteOnlyHotSwitchingPreservesSingleCategoryAndZeroDeactivate() async throws {
+        let harness = PlaybackRecoveryTestHarness()
+        await harness.playThroughHDMI()
+        for _ in 1...5 {
+            await harness.switchToAirPlay()
+            await harness.switchToHDMI()
+        }
+        XCTAssertEqual(harness.maximumPotentiallyAudibleOutputs, 1)
+        XCTAssertEqual(harness.categoryCallCount, 1, "Route-only handoff must never call setCategory after initial acquisition")
+        XCTAssertEqual(harness.routeOnlyDeactivateCount, 0, "Route-only handoff must never call deactivate")
+        await harness.stop()
+        XCTAssertEqual(harness.routeOnlyDeactivateCount, 1, "Explicit stop must call deactivate exactly once")
+    }
+
+    func testAirPlayWithDefaultPolicyFailsClosedWithoutBackendCreation() async throws {
+        let harness = PlaybackRecoveryTestHarness(actualPolicy: .default)
+        await harness.playThroughHDMI()
+        XCTAssertEqual(harness.backendHistory, [.sampleBuffer])
+
+        await harness.switchToAirPlay()
+        XCTAssertFalse(harness.backendHistory.contains(.hlsAVPlayer), "AirPlay on default policy must not create HLS backend")
+        await harness.stop()
+    }
+
+    func testQuiescentEndpointHandoffBetweenSampleBufferRoutesReusesBackendWithoutRecreation() async throws {
+        let harness = PlaybackRecoveryTestHarness()
+        await harness.playThroughHDMI()
+        XCTAssertEqual(harness.backendHistory, [.sampleBuffer])
+        XCTAssertEqual(harness.createdBackends.count, 1)
+        let initialBackend = harness.createdBackends[0]
+        XCTAssertEqual(initialBackend.suspendCallCount, 0)
+        XCTAssertEqual(initialBackend.activationCallCount, 1)
+
+        await harness.switchToBluetooth()
+        XCTAssertEqual(harness.currentState, .playing(harness.currentRequest!), "Current state after switchToBluetooth")
+        XCTAssertEqual(harness.backendHistory, [.sampleBuffer], "Switching between SampleBuffer routes must reuse quiescent backend")
+        XCTAssertEqual(harness.createdBackends.count, 1, "No new backend should be created during quiescent endpoint handoff")
+        XCTAssertEqual(initialBackend.suspendCallCount, 1, "Quiescent handoff must suspend the active backend")
+        XCTAssertEqual(initialBackend.activationCallCount, 2, "Quiescent handoff must reactivate the suspended backend")
+        XCTAssertFalse(initialBackend.isSuspendedSnapshot, "Backend must not remain suspended after reactivation")
+        XCTAssertEqual(harness.categoryCallCount, 1)
+        XCTAssertEqual(harness.routeOnlyDeactivateCount, 0)
+        await harness.stop()
     }
 }

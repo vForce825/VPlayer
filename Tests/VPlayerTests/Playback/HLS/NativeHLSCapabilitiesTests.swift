@@ -5,6 +5,7 @@
 import AudioToolbox
 import AVFoundation
 import CoreMedia
+import CoreVideo
 import CryptoKit
 import Foundation
 import XCTest
@@ -437,5 +438,269 @@ extension NativeHLSCapabilitiesTests {
         }
         XCTAssertEqual(status, noErr)
         return try XCTUnwrap(format)
+    }
+
+    // MARK: - Native Dolby Audio Configuration
+
+    func testSelectedDolbyRawBoxAndCoreAudioCookieRepresentationsHaveSameSemanticFacts() throws {
+        for codec in [AudioCodec.ac3, .eac3] {
+            let box = dolbyConfiguration(codec)
+            let raw = Data(box.dropFirst(8))
+            let wire: [UInt8] = codec == .ac3 ? [0x61, 0x63, 0x2D, 0x33] : [0x65, 0x63, 0x2D, 0x33]
+            let cookie = Data([0, 0, 0, 12, 0x66, 0x72, 0x6D, 0x61] + wire) + box
+            let expected = try NativeDolbyAudioConfiguration.parse(cookie: box, codec: codec, sampleRate: 48_000)
+            for bytes in [raw, box, cookie, cookie + Data([0, 0, 0, 8, 0, 0, 0, 0])] {
+                XCTAssertEqual(try NativeDolbyAudioConfiguration.parse(cookie: bytes, codec: codec, sampleRate: 48_000), expected)
+            }
+            XCTAssertEqual(expected.profile, codec == .ac3 ? 8 : 16)
+            XCTAssertEqual(expected.channelCount, 6)
+            XCTAssertTrue(expected.matches(dolbySource(codec), observedChannelMask: 0x3F),
+                "Absent original bytes still require the parsed selected bsid/rate/layout and independent service")
+            XCTAssertTrue(expected.matches(dolbySource(codec, configuration: raw), observedChannelMask: 0x3F))
+            XCTAssertTrue(expected.matches(dolbySource(codec, configuration: cookie), observedChannelMask: 0x3F))
+        }
+    }
+
+    func testNativeMonoUsesCenterAndSameChannelCountCannotHideBackVersusSideChange() throws {
+        for codec in [AudioCodec.ac3, .eac3] {
+            let mono = try NativeDolbyAudioConfiguration.parse(cookie: dolbyConfiguration(codec, mode: 1, lfe: false), codec: codec, sampleRate: 48_000)
+            XCTAssertTrue(mono.matches(dolbySource(codec, channels: 1, mask: 4), observedChannelMask: 4))
+            XCTAssertFalse(mono.matches(dolbySource(codec, channels: 1, mask: 1), observedChannelMask: 1))
+            let surround = try NativeDolbyAudioConfiguration.parse(cookie: dolbyConfiguration(codec), codec: codec, sampleRate: 48_000)
+            XCTAssertTrue(surround.matches(dolbySource(codec, mask: 0x60F), observedChannelMask: 0x60F))
+            XCTAssertFalse(surround.matches(dolbySource(codec, mask: 0x60F), observedChannelMask: 0x3F))
+            XCTAssertFalse(surround.matches(dolbySource(codec, mask: 0x3F), observedChannelMask: 0x60F))
+        }
+    }
+
+    func testActualProfileRateAndConfigurationMustMatchOriginalSourceFacts() throws {
+        for codec in [AudioCodec.ac3, .eac3] {
+            let bytes = dolbyConfiguration(codec)
+            XCTAssertThrowsError(try NativeDolbyAudioConfiguration.parse(cookie: bytes, codec: codec, sampleRate: 44_100),
+                "Passing a caller rate into the existing parser cannot validate fscod")
+            let value = try NativeDolbyAudioConfiguration.parse(cookie: bytes, codec: codec, sampleRate: 48_000)
+            XCTAssertFalse(value.matches(dolbySource(codec, profile: codec == .ac3 ? 9 : 15), observedChannelMask: 0x3F))
+            XCTAssertFalse(value.matches(dolbySource(codec, configuration: dolbyConfiguration(codec, bitrate: 11)), observedChannelMask: 0x3F))
+            XCTAssertFalse(value.matches(dolbySource(codec, service: .associated), observedChannelMask: 0x3F))
+        }
+        XCTAssertThrowsError(try NativeDolbyAudioConfiguration.parse(cookie: dolbyConfiguration(.eac3, fscod: 3), codec: .eac3, sampleRate: 24_000),
+            "dec3 fscod3 alone cannot distinguish its half-rate")
+        XCTAssertThrowsError(try NativeDolbyAudioConfiguration.parse(cookie: dolbyConfiguration(.ac3, profile: 9), codec: .ac3, sampleRate: 48_000))
+        XCTAssertEqual(try NativeDolbyAudioConfiguration.parse(cookie: dolbyConfiguration(.ac3, profile: 9), codec: .ac3, sampleRate: 24_000).sampleRate, 24_000)
+    }
+
+    func testMissingAmbiguousOrWrongCodecCookieDoesNotGrantNativeAdmission() throws {
+        for codec in [AudioCodec.ac3, .eac3] {
+            XCTAssertThrowsError(try NativeDolbyAudioConfiguration.parse(cookie: Data(), codec: codec, sampleRate: 48_000))
+            XCTAssertThrowsError(try NativeDolbyAudioConfiguration.parse(cookie: Data([0, 0]), codec: codec, sampleRate: 48_000))
+            XCTAssertThrowsError(try NativeDolbyAudioConfiguration.parse(cookie: dolbyConfiguration(codec, mode: 0), codec: codec, sampleRate: 48_000))
+            XCTAssertThrowsError(try NativeDolbyAudioConfiguration.parse(cookie: dolbyConfiguration(codec, bsmod: 2), codec: codec, sampleRate: 48_000))
+        }
+        XCTAssertThrowsError(try NativeDolbyAudioConfiguration.parse(cookie: dolbyConfiguration(.eac3), codec: .ac3, sampleRate: 48_000))
+        XCTAssertThrowsError(try NativeDolbyAudioConfiguration.parse(cookie: dolbyConfiguration(.ac3), codec: .eac3, sampleRate: 48_000))
+    }
+
+    // MARK: - Selected Native Video Format
+
+    @MainActor
+    func testSameParameterSetsCannotBorrowPreflightColorAfterContainerTransferChanges() throws {
+        let fixture = try NativeSelectedColorFixture()
+        let admitted = try fixture.facts(sampleEntry: "avc1")
+        XCTAssertNoThrow(try SystemNativeHLSAssetInspector.videoFacts(fixture.format(), expected: admitted))
+        for transfer in [kCMFormatDescriptionTransferFunction_SMPTE_ST_2084_PQ, kCMFormatDescriptionTransferFunction_ITU_R_2100_HLG] {
+            let changed = try fixture.format(transfer: transfer)
+            XCTAssertEqual(try extractH264ParameterSets(changed), fixture.parameters,
+                "The regression must keep SPS/PPS and dimensions identical")
+            XCTAssertThrowsError(try SystemNativeHLSAssetInspector.videoFacts(changed, expected: admitted))
+        }
+    }
+
+    @MainActor
+    func testKnownPreflightColorDoesNotFillMissingUnknownOrContradictoryCurrentFields() throws {
+        let fixture = try NativeSelectedColorFixture(), admitted = try fixture.facts(sampleEntry: "avc1")
+        for key in [kCMFormatDescriptionExtension_ColorPrimaries, kCMFormatDescriptionExtension_TransferFunction, kCMFormatDescriptionExtension_YCbCrMatrix] {
+            XCTAssertThrowsError(try SystemNativeHLSAssetInspector.videoFacts(fixture.format(omit: key), expected: admitted))
+        }
+        XCTAssertThrowsError(try SystemNativeHLSAssetInspector.videoFacts(fixture.format(primaries: kCMFormatDescriptionColorPrimaries_ITU_R_2020), expected: admitted))
+        XCTAssertThrowsError(try SystemNativeHLSAssetInspector.videoFacts(fixture.format(matrix: kCMFormatDescriptionYCbCrMatrix_ITU_R_2020), expected: admitted))
+        XCTAssertThrowsError(try SystemNativeHLSAssetInspector.videoFacts(fixture.format(transfer: "Unspecified" as CFString), expected: admitted))
+        XCTAssertThrowsError(try SystemNativeHLSAssetInspector.videoFacts(fixture.format(alternativeTransfer: true), expected: admitted))
+    }
+
+    @MainActor
+    func testRec601SelectedAppearanceUsesCoreVideoAliasesAndKeepsSourceCodes() throws {
+        let fixture = try NativeSelectedColorFixture()
+        let nativeMatrices: [CFString] = [
+            try XCTUnwrap(CVYCbCrMatrixGetStringForIntegerCodePoint(5)).takeUnretainedValue(),
+            kCVImageBufferYCbCrMatrix_ITU_R_601_4
+        ]
+        XCTAssertEqual(try XCTUnwrap(CVYCbCrMatrixGetStringForIntegerCodePoint(6)).takeUnretainedValue() as String,
+            kCVImageBufferYCbCrMatrix_ITU_R_601_4 as String)
+        for primaries: UInt16 in [5, 6] {
+            for transfer: UInt16 in [1, 6] {
+                for matrix: UInt16 in [5, 6] {
+                    let color = (try XCTUnwrap(DemuxColorPrimaries(rawValue: primaries)),
+                        try XCTUnwrap(DemuxColorTransfer(rawValue: transfer)),
+                        try XCTUnwrap(DemuxColorMatrix(rawValue: matrix)))
+                    let expected = try fixture.facts(sampleEntry: "avc1", color: color)
+                    let nativePrimaries = try XCTUnwrap(CVColorPrimariesGetStringForIntegerCodePoint(Int32(primaries))).takeUnretainedValue()
+                    let nativeTransfer = try XCTUnwrap(CVTransferFunctionGetStringForIntegerCodePoint(Int32(transfer))).takeUnretainedValue()
+                    XCTAssertEqual(nativePrimaries as String, (primaries == 5
+                        ? kCVImageBufferColorPrimaries_EBU_3213 : kCVImageBufferColorPrimaries_SMPTE_C) as String)
+                    for nativeMatrix in nativeMatrices {
+                        let actual = try SystemNativeHLSAssetInspector.videoFacts(fixture.format(primaries: nativePrimaries,
+                            transfer: nativeTransfer, matrix: nativeMatrix), expected: expected)
+                        XCTAssertEqual(actual.colorPrimaries?.rawValue, primaries)
+                        XCTAssertEqual(actual.colorTransfer?.rawValue, transfer)
+                        XCTAssertEqual(actual.colorMatrix?.rawValue, matrix)
+                        let otherPrimaries = primaries == 5 ? kCVImageBufferColorPrimaries_SMPTE_C : kCVImageBufferColorPrimaries_EBU_3213
+                        XCTAssertThrowsError(try SystemNativeHLSAssetInspector.videoFacts(fixture.format(primaries: otherPrimaries,
+                            transfer: nativeTransfer, matrix: nativeMatrix), expected: expected))
+                        XCTAssertThrowsError(try SystemNativeHLSAssetInspector.videoFacts(fixture.format(primaries: nativePrimaries,
+                            transfer: kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ, matrix: nativeMatrix), expected: expected))
+                    }
+                    let rejectedMatrices: [CFString] = [kCVImageBufferYCbCrMatrix_ITU_R_709_2,
+                        kCVImageBufferYCbCrMatrix_ITU_R_2020, "Unspecified" as CFString]
+                    for rejected in rejectedMatrices {
+                        XCTAssertThrowsError(try SystemNativeHLSAssetInspector.videoFacts(fixture.format(primaries: nativePrimaries,
+                            transfer: nativeTransfer, matrix: rejected), expected: expected))
+                    }
+                }
+            }
+        }
+    }
+
+    @MainActor
+    func testSourceRec601MetadataCannotEnterSharedGeneratedFormatBuilder() throws {
+        let fixture = try NativeSelectedColorFixture()
+        for metadata in [DemuxVideoMetadata(primaries: .bt470BG), .init(primaries: .smpte170M),
+                         .init(transfer: .smpte170M), .init(matrix: .bt470BG), .init(matrix: .smpte170M)] {
+            XCTAssertThrowsError(try VideoFormatDescriptionBuilder.make(codec: .h264,
+                parameterSets: fixture.parameters, videoMetadata: metadata))
+        }
+    }
+
+    @MainActor
+    func testNativeSampleEntryDoesNotSilentlyCollapseContainerAliases() throws {
+        let fixture = try NativeSelectedColorFixture(), format = try fixture.format()
+        XCTAssertEqual(CMFormatDescriptionGetMediaSubType(format), kCMVideoCodecType_H264)
+        XCTAssertNoThrow(try SystemNativeHLSAssetInspector.videoFacts(format, expected: fixture.facts(sampleEntry: "avc1")))
+        XCTAssertThrowsError(try SystemNativeHLSAssetInspector.videoFacts(format, expected: fixture.facts(sampleEntry: "avc3")))
+        XCTAssertNoThrow(try SystemNativeHLSAssetInspector.videoFacts(format, expected: fixture.facts(sampleEntry: nil, container: .mpegTS)))
+        XCTAssertThrowsError(try SystemNativeHLSAssetInspector.videoFacts(format, expected: fixture.facts(sampleEntry: nil, container: .fragmentedMP4)))
+    }
+
+    @MainActor
+    func testSelectedSPSPeriodRequiresExplicitProgressiveFixedTiming() throws {
+        let fixed = try NativeSelectedColorFixture(fixedTiming: true)
+        XCTAssertEqual(SystemNativeHLSAssetInspector.selectedFixedFrameRate(parameterSets: fixed.parameters, codec: .h264),
+            MediaRational(num: 25, den: 1))
+        for unsupported in [try NativeSelectedColorFixture(), try NativeSelectedColorFixture(fixedTiming: false)] {
+            XCTAssertNil(SystemNativeHLSAssetInspector.selectedFixedFrameRate(parameterSets: unsupported.parameters, codec: .h264))
+        }
+        XCTAssertNil(SystemNativeHLSAssetInspector.selectedFixedFrameRate(parameterSets: fixed.parameters, codec: .hevc),
+            "HEVC POC timing alone is not an explicit fixed presentation cadence")
+        let different = try NativeSelectedColorFixture(fixedTiming: true, timeScale: 60)
+        XCTAssertNil(SystemNativeHLSAssetInspector.selectedFixedFrameRate(
+            parameterSets: fixed.parameters + [different.parameters[0]], codec: .h264))
+    }
+
+    private func dolbySource(_ codec: VPlayerPlayback.AudioCodec, profile: Int32? = nil, channels: Int32 = 6, mask: UInt64 = 0x3F,
+                             configuration: Data = Data(), service: HLSSourceAudioService = .independentMain) -> HLSSourceAudioFacts {
+        .init(codec: codec, profile: profile ?? (codec == .ac3 ? 8 : 16), sampleRate: 48_000,
+            channelCount: channels, channelMask: mask, decoderConfiguration: configuration,
+            priming: .notSignaledPreserveTimestamps, service: service, formatValidated: true)
+    }
+
+    private func dolbyConfiguration(_ codec: VPlayerPlayback.AudioCodec, mode: UInt8 = 7, lfe: Bool = true,
+                                    fscod: UInt8 = 0, profile: UInt8? = nil, bsmod: UInt8 = 0, bitrate: UInt32 = 10) -> Data {
+        if codec == .ac3 {
+            let payload = UInt32(fscod) << 22 | UInt32(profile ?? 8) << 17 | UInt32(bsmod) << 14 |
+                UInt32(mode) << 11 | UInt32(lfe ? 1 : 0) << 10 | bitrate << 5
+            return Data([0, 0, 0, 11, 0x64, 0x61, 0x63, 0x33,
+                UInt8((payload >> 16) & 255), UInt8((payload >> 8) & 255), UInt8(payload & 255)])
+        }
+        let payload = UInt32(fscod) << 22 | UInt32(profile ?? 16) << 17 | UInt32(bsmod) << 12 |
+            UInt32(mode) << 9 | UInt32(lfe ? 1 : 0) << 8
+        return Data([0, 0, 0, 13, 0x64, 0x65, 0x63, 0x33, UInt8((bitrate << 3) >> 8), UInt8((bitrate << 3) & 255),
+            UInt8((payload >> 16) & 255), UInt8((payload >> 8) & 255), UInt8(payload & 255)])
+    }
+
+    private func extractH264ParameterSets(_ format: CMFormatDescription) throws -> [Data] {
+        var count = 0, width: Int32 = 0
+        var values: [Data] = []
+        for index in 0..<2 {
+            var pointer: UnsafePointer<UInt8>?, length = 0
+            XCTAssertEqual(CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format, parameterSetIndex: index,
+                parameterSetPointerOut: &pointer, parameterSetSizeOut: &length, parameterSetCountOut: &count,
+                nalUnitHeaderLengthOut: &width), noErr)
+            values.append(Data(bytes: try XCTUnwrap(pointer), count: length))
+        }
+        XCTAssertEqual(count, 2)
+        return values
+    }
+}
+
+/// Ordinary High-profile 1080p parameter sets omit VUI color, so the only
+/// effective color comes from the container's Core Media extension dictionary.
+private struct NativeSelectedColorFixture {
+    let parameters: [Data]
+    let base: CMFormatDescription
+    init(fixedTiming: Bool? = nil, timeScale: UInt64 = 50) throws {
+        var sps = BitstreamTestWriter()
+        sps.write(100, count: 8); sps.write(0, count: 8); sps.write(40, count: 8)
+        sps.writeUE(0); sps.writeUE(1); sps.writeUE(0); sps.writeUE(0)
+        sps.write(0, count: 1); sps.write(0, count: 1)
+        sps.writeUE(0); sps.writeUE(0); sps.writeUE(0); sps.writeUE(4); sps.write(0, count: 1)
+        sps.writeUE(119); sps.writeUE(67); sps.write(1, count: 1); sps.write(1, count: 1)
+        sps.write(1, count: 1); sps.writeUE(0); sps.writeUE(0); sps.writeUE(0); sps.writeUE(4)
+        if let fixedTiming {
+            sps.write(1, count: 1)
+            sps.write(0, count: 1); sps.write(0, count: 1); sps.write(0, count: 1); sps.write(0, count: 1)
+            sps.write(1, count: 1); sps.write(1, count: 32); sps.write(timeScale, count: 32)
+            sps.write(fixedTiming ? 1 : 0, count: 1)
+            sps.write(0, count: 1); sps.write(0, count: 1); sps.write(0, count: 1); sps.write(0, count: 1)
+        } else { sps.write(0, count: 1) }
+        var pps = BitstreamTestWriter()
+        pps.writeUE(0); pps.writeUE(0); pps.write(0, count: 1); pps.write(0, count: 1)
+        pps.writeUE(0); pps.writeUE(0); pps.writeUE(0); pps.write(0, count: 1); pps.write(0, count: 2)
+        pps.writeUE(0); pps.writeUE(0); pps.writeUE(0); pps.write(1, count: 1); pps.write(0, count: 1); pps.write(0, count: 1)
+        parameters = [
+            BitstreamTestWriter.makeH264NAL(header: 0x67, rbsp: sps.finishRBSP()),
+            BitstreamTestWriter.makeH264NAL(header: 0x68, rbsp: pps.finishRBSP()),
+        ]
+        base = try VideoFormatDescriptionBuilder.make(codec: .h264, parameterSets: parameters)
+    }
+
+    func format(primaries: CFString = kCMFormatDescriptionColorPrimaries_ITU_R_709_2,
+                transfer: CFString = kCMFormatDescriptionTransferFunction_ITU_R_709_2,
+                matrix: CFString = kCMFormatDescriptionYCbCrMatrix_ITU_R_709_2,
+                omit: CFString? = nil, alternativeTransfer: Bool = false) throws -> CMFormatDescription {
+        var extensions = CMFormatDescriptionGetExtensions(base) as? [String: Any] ?? [:]
+        extensions[kCMFormatDescriptionExtension_ColorPrimaries as String] = primaries
+        extensions[kCMFormatDescriptionExtension_TransferFunction as String] = transfer
+        extensions[kCMFormatDescriptionExtension_YCbCrMatrix as String] = matrix
+        if let omit { extensions.removeValue(forKey: omit as String) }
+        if alternativeTransfer { extensions[kCMFormatDescriptionExtension_AlternativeTransferCharacteristics as String] = 18 }
+        var result: CMFormatDescription?
+        let size = CMVideoFormatDescriptionGetDimensions(base)
+        let status = CMVideoFormatDescriptionCreate(allocator: kCFAllocatorDefault, codecType: kCMVideoCodecType_H264,
+            width: size.width, height: size.height, extensions: extensions as CFDictionary, formatDescriptionOut: &result)
+        guard status == noErr else { throw HLSSourceError.unsupportedMedia }
+        return try XCTUnwrap(result)
+    }
+
+    func facts(sampleEntry: String?, container: HLSMediaFacts.Container = .fragmentedMP4,
+               color: (DemuxColorPrimaries, DemuxColorTransfer, DemuxColorMatrix) = (.bt709, .bt709, .bt709)) throws -> HLSCompatibilityFacts {
+        let context = try sourceContext()
+        let source = ResolvedPlaybackSource(context: context, responseURL: context.entryURL, generation: 1, topology: .media(Data()))
+        let dimensions = CMVideoFormatDescriptionGetDimensions(base)
+        let video = HLSVideoFacts(codec: .h264, profile: 100, scan: .progressive, parameterSetsValidated: true,
+            configurationFingerprint: try HLSVideoConfigurationFingerprint.make(codec: .h264, parameterSets: parameters),
+            width: dimensions.width, height: dimensions.height, chromaFormat: 1, bitDepth: 8, level: 40,
+            tier: .main, frameRate: MediaRational(num: 25, den: 1), videoRange: .sdr,
+            colorPrimaries: color.0, colorTransfer: color.1, colorMatrix: color.2, sampleEntry: sampleEntry)
+        return .init(source: source, media: [.init(url: context.entryURL, container: container, video: video,
+            audio: [], hasUnsupportedTracks: false)], complete: true, inspectedBytes: 32)
     }
 }

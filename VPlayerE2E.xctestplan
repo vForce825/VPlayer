@@ -1,0 +1,25 @@
+{
+  "configurations": [
+    {
+      "id": "8F2B9A10-4D6C-4E12-9B3A-7E5C1D2A4F89",
+      "name": "LivePlaylistE2E",
+      "options": {}
+    }
+  ],
+  "defaultOptions": {
+    "defaultTestExecutionTimeAllowance": 180,
+    "maximumTestExecutionTimeAllowance": 300,
+    "testTimeoutsEnabled": true
+  },
+  "testTargets": [
+    {
+      "parallelizable": false,
+      "target": {
+        "containerPath": "container:VPlayer.xcodeproj",
+        "identifier": "E3FA83746A81E2F080E87D11",
+        "name": "VPlayerMacOSE2ETests"
+      }
+    }
+  ],
+  "version": 1
+}

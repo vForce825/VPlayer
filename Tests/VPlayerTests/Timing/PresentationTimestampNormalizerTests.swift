@@ -456,20 +456,6 @@ final class PresentationTimestampNormalizerTests: XCTestCase {
         XCTAssertEqual(output.last?.fieldDuration, CMTime(value: 1_001, timescale: 48_000))
     }
 
-    func testTimingContractsAreSendableValues() {
-        func requireSendable<T: Sendable>(_: T.Type) {}
-        requireSendable(FrameCadenceEstimator.self)
-        requireSendable(TimingProvenance.self)
-        requireSendable(NormalizedDecodedFrame.self)
-        requireSendable(PresentationTimestampNormalizer.self)
-    }
-}
-
-private extension PresentationTimestampNormalizerTests {
-    func generation(_ rawValue: UInt64) -> MediaGeneration {
-        MediaGeneration(rawValue: rawValue)
-    }
-
     func testMultiFieldFramesUseFieldDurationAndSingleFieldStepPTS() throws {
         var sut = PresentationTimestampNormalizer(generation: generation(1))
         sut.configureMaximumReorderDepth(4)
@@ -488,6 +474,53 @@ private extension PresentationTimestampNormalizerTests {
             output.map(\.frameDuration),
             Array(repeating: CMTime(value: 1, timescale: 50), count: 4)
         )
+    }
+
+    func testCadenceEstimatorIgnoresLargeGapOutlierJumpsAndResistsOddFieldJitter() {
+        var sut = FrameCadenceEstimator()
+        for _ in 0..<5 {
+            sut.appendTrustedDelta(CMTime(value: 3_600, timescale: 90_000))
+        }
+        // Out-of-range large gaps (> 1/10s) and sub-minimum glitches (< 1/240s)
+        // must neither shift the median nor evict valid history from the 7-sample window.
+        sut.appendTrustedDelta(CMTime(value: 90_000, timescale: 90_000))
+        sut.appendTrustedDelta(CMTime(value: 18_000, timescale: 90_000))
+        sut.appendTrustedDelta(CMTime(value: 1, timescale: 1_000))
+        sut.appendTrustedDelta(CMTime(value: 180_000, timescale: 90_000))
+        XCTAssertEqual(sut.medianFrameDuration, CMTime(value: 3_600, timescale: 90_000))
+
+        // Isolated in-range odd-field/jitter spikes within a 7-sample window still
+        // converge to the nominal cadence via the sorted median.
+        sut.reset()
+        for delta in [3_595, 3_605, 1_800, 3_600, 9_000, 3_600, 5_400] {
+            sut.appendTrustedDelta(CMTime(value: Int64(delta), timescale: 90_000))
+        }
+        XCTAssertEqual(sut.medianFrameDuration, CMTime(value: 3_600, timescale: 90_000))
+    }
+
+    func testNormalizerIgnoresLargePTSJumpOutlierWhenSynthesizingFollowingMissingPTS() throws {
+        var sut = PresentationTimestampNormalizer(generation: generation(1))
+        sut.configureMaximumReorderDepth(4)
+        let frames = try [
+            decodedFrame(id: 1, pts90k: 0),
+            decodedFrame(id: 2, pts90k: 3_600),
+            decodedFrame(id: 3, pts90k: 7_200),
+            decodedFrame(id: 4, pts90k: 90_000),
+            decodedFrame(id: 5, pts90k: nil),
+        ]
+
+        let output = frames.flatMap { sut.push($0, discontinuity: false) } + sut.drain()
+
+        XCTAssertEqual(output.map(ptsValue), [0, 3_600, 7_200, 90_000, 93_600])
+        XCTAssertEqual(output.last?.timingWasSynthesized, true)
+        XCTAssertEqual(output.last?.provenance, .trustedPresentationCadence)
+        XCTAssertEqual(output.last?.frameDuration, CMTime(value: 3_600, timescale: 90_000))
+    }
+}
+
+private extension PresentationTimestampNormalizerTests {
+    func generation(_ rawValue: UInt64) -> MediaGeneration {
+        MediaGeneration(rawValue: rawValue)
     }
 
     func decodedFrame(

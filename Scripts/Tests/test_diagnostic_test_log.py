@@ -31,10 +31,25 @@ class DiagnosticLogTests(unittest.TestCase):
 
     def test_required_names_exist_in_the_independent_swift_test_sources(self):
         root = PATH.parents[1] / "Tests"
+        file_texts = [path.read_text() for path in root.rglob("*.swift")]
+        inheritance = {}
+        for text in file_texts:
+            for match in re.finditer(r"\b(?:final\s+)?class\s+(\w+)\s*:\s*(\w+)\b", text):
+                inheritance[match.group(1)] = match.group(2)
+        test_bases = {"XCTestCase"}
+        changed = True
+        while changed:
+            changed = False
+            for cls, parent in inheritance.items():
+                if parent in test_bases and cls not in test_bases:
+                    test_bases.add(cls)
+                    changed = True
         source_cases = set()
-        for path in root.rglob("*.swift"):
-            text = path.read_text()
-            classes = list(re.finditer(r"\b(?:final\s+)?class\s+(\w+)\s*:\s*XCTestCase\b", text))
+        for text in file_texts:
+            classes = [
+                match for match in re.finditer(r"\b(?:final\s+)?class\s+(\w+)\s*:\s*(\w+)\b", text)
+                if match.group(2) in test_bases
+            ]
             for index, declaration in enumerate(classes):
                 cls = declaration.group(1)
                 start = declaration.end()

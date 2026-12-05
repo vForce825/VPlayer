@@ -146,7 +146,7 @@ class IOSPiPRuntimeTests(unittest.TestCase):
             self.assertNotIn(temp.encode(), result.stderr)
 
     def test_native_marker_uses_the_same_single_api_read_as_the_skip_guard(self):
-        text = (ROOT / 'Tests/VPlayeriOSTests/IOSPictureInPictureCoordinatorTests.swift').read_text()
+        text = (ROOT / 'Tests/VPlayeriOSTests/IOSNativePictureInPictureTests.swift').read_text()
         method = text.split('func testRealSampleBufferPiPStartsRestoresAndClosesTheRetainedSession()', 1)[1]
         method = method.split('let scene =', 1)[0]
         self.assertEqual(method.count('AVPictureInPictureController.isPictureInPictureSupported()'), 1)

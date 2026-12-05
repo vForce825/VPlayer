@@ -424,14 +424,20 @@ final class SynchronousSafetyIngressCell: @unchecked Sendable {
             return .performed(application)
         case .registrationValidated: return .performed(.rejected) // 验证值只供receive在同锁立即消费。
         case .audioSessionCall(let value):
-            if case .claimRejected(let output, let freeze, let fence, let failure) = value {
+            if case .claimRejected(let output, let freeze, let fence, let failure, let routeBoundaryTimeout) = value {
                 if let failure { failClosed(failure) }
                 if state.failure == nil {
                     state.output = output
                     state.freezeGeneration = freeze
                     state.audioAdmissionFenceRevision = fence
                 } else { revokeOutput(); applyTerminalIngress(state) }
-                // 只结算claim的安全更新，不签发permit或伪造SDK completion。
+                // 只结算claim的安全更新，不签发permit或伪造SDK completion；
+                // 仅向唯一控制executor传递已接受的路由超时原因供锁外发布。
+                if let routeBoundaryTimeout {
+                    return .performed(.audioSessionCall(.claimRejected(
+                        output, freezeGeneration: freeze, audioAdmissionFenceRevision: fence,
+                        failure: nil, routeBoundaryTimeout: routeBoundaryTimeout)))
+                }
                 return .performed(.audioSessionCall(.rejected))
             }
             if case .completed(let completion, let output, let freeze, let fence) = value {

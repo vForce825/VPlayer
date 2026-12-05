@@ -1468,10 +1468,14 @@ final class ControlTaskRegistry: @unchecked Sendable {
                               let observation = pending.ticket, pending.sampler == ticket,
                               let handle = ownedLeaseResources?.monitor?.object as? PlaybackAudioSessionRegistration,
                               ownsRegistration(handle, allowsClosing: false) else { return .rejected }
-                        guard try operations.beginOutputRouteSample(observation, source: ticket, output: &output) != nil else {
+                        switch try operations.beginOutputRouteSample(observation, source: ticket, output: &output) {
+                        case .claimed:
+                            registration = handle
+                        case .rejected:
                             return rejectedAudioSessionClaim(output: output, failure: nil)
+                        case .timedOut(let cause):
+                            return rejectedAudioSessionClaim(output: output, failure: nil, routeBoundaryTimeout: cause)
                         }
-                        registration = handle
                     } else {
                         registration = nil
                         guard try operations.claimStart(ticket, output: &output) else {
@@ -1499,6 +1503,7 @@ final class ControlTaskRegistry: @unchecked Sendable {
                 var followUp: ControlTaskTicket?
                 var reactivationReceipt: AudioSessionReactivationCompletionReceipt?
                 var terminalOwner: OutputTransitionOwnerTicket?
+                var routeBoundaryTimeout: RouteBoundaryTimeoutCause?
                 var accepted = false
                 do {
                     switch (returned.permit.operation, returned.result) {
@@ -1574,7 +1579,8 @@ final class ControlTaskRegistry: @unchecked Sendable {
                             }
                         }
                         let application = try prepareAndCompleteRouteSample(claim, result: .none, rawEvidence: evidence,
-                            snapshot: incoming, allocator: allocator, instant: instant)
+                            snapshot: incoming, allocator: allocator, instant: instant,
+                            routeBoundaryTimeout: &routeBoundaryTimeout)
                         switch application {
                         case .routeSampled(_, _, _, let replacement): accepted = true; followUp = replacement
                         case .routeSampleSettled(let replacement): followUp = replacement
@@ -1611,7 +1617,8 @@ final class ControlTaskRegistry: @unchecked Sendable {
                     snapshot.output = output
                     return .completed(.init(disposition: accepted ? .accepted : .settled, followUp: followUp, failure: nil,
                         reactivationReceipt: reactivationReceipt, terminalOwner: terminalOwner,
-                        terminalRecoveryFailureStage: terminalOwner == nil ? nil : recoveryFailureStage(for: purpose)),
+                        terminalRecoveryFailureStage: terminalOwner == nil ? nil : recoveryFailureStage(for: purpose),
+                        routeBoundaryTimeout: routeBoundaryTimeout),
                         output, freezeGeneration: snapshot.freezeGeneration, audioAdmissionFenceRevision: snapshot.audioAdmissionFenceRevision)
                 } catch {
                     // 已归还permit和真实terminal不回滚；尤其success不能因后继耗尽而遗失deactivate责任。
@@ -1625,10 +1632,12 @@ final class ControlTaskRegistry: @unchecked Sendable {
         }
 
         private func rejectedAudioSessionClaim(output: PlaybackOutputSafetyState,
-            failure: PlaybackSafetyFailure?) -> AudioSessionBlockingCallApplication {
+            failure: PlaybackSafetyFailure?,
+            routeBoundaryTimeout: RouteBoundaryTimeoutCause? = nil) -> AudioSessionBlockingCallApplication {
             snapshot.output = output
             return .claimRejected(output, freezeGeneration: snapshot.freezeGeneration,
-                audioAdmissionFenceRevision: snapshot.audioAdmissionFenceRevision, failure: failure)
+                audioAdmissionFenceRevision: snapshot.audioAdmissionFenceRevision, failure: failure,
+                routeBoundaryTimeout: routeBoundaryTimeout)
         }
 
         func prepareRecoveryParent(context: OutputResourceContext, snapshot incoming: PlaybackSafetySnapshot,
@@ -2141,7 +2150,8 @@ final class ControlTaskRegistry: @unchecked Sendable {
 
         private func prepareAndCompleteRouteSample(_ claim: OutputRouteSampleClaim, result: OutputRouteSampleResult,
             rawEvidence: AudioSessionRouteSampleEvidence? = nil,
-            snapshot incoming: PlaybackSafetySnapshot, allocator: PlaybackIdentityAllocator, instant: UInt64) throws -> OutputControlApplication {
+            snapshot incoming: PlaybackSafetySnapshot, allocator: PlaybackIdentityAllocator, instant: UInt64,
+            routeBoundaryTimeout: inout RouteBoundaryTimeoutCause?) throws -> OutputControlApplication {
             guard routeSampleClaim == claim,
                   let index = commands.firstIndex(where: { $0?.controlTaskTicket == claim.source }) else { return .rejected }
             if commands[index]?.phase == .cancelRequested {
@@ -2172,6 +2182,7 @@ final class ControlTaskRegistry: @unchecked Sendable {
                 boundary = .ordinary(deadline)
                 guard instant < deadline.deadlineInstant else {
                     let application = try terminateRouteSample(&context, index: index, instant: instant)
+                    routeBoundaryTimeout = .ordinaryRoute
                     returnedSampleNeedsTerminal = false
                     return application
                 }
@@ -2181,10 +2192,15 @@ final class ControlTaskRegistry: @unchecked Sendable {
                     return .rejected
                 }
                 guard let elapsed = stage.effectiveElapsed(at: instant) else { throw PlaybackSafetyFailure.clockOverflow }
-                guard elapsed < stage.budget.maximumEffectiveDuration,
-                      stage.budget.inheritedRouteAvailabilityConstraint?.ordinaryAbsolute.map({ instant < $0.deadlineInstant }) ?? true
-                else {
+                let postExpired = elapsed >= stage.budget.maximumEffectiveDuration
+                let inheritedOrdinaryExpired = stage.budget.inheritedRouteAvailabilityConstraint?.ordinaryAbsolute
+                    .map { instant >= $0.deadlineInstant } ?? false
+                guard !postExpired && !inheritedOrdinaryExpired else {
+                    let originPhase = context.phase
                     let application = try terminateRouteSample(&context, index: index, instant: instant)
+                    routeBoundaryTimeout = (!postExpired && inheritedOrdinaryExpired)
+                        ? .ordinaryRoute
+                        : .deadline(originPhase)
                     returnedSampleNeedsTerminal = false
                     return application
                 }
@@ -2197,7 +2213,9 @@ final class ControlTaskRegistry: @unchecked Sendable {
                 switch original { case .coldStart(let value), .outputRecovery(let value): parent = value }
                 guard let elapsed = parentEffectiveElapsed(parent, at: instant) else { throw PlaybackSafetyFailure.clockOverflow }
                 guard elapsed < parent.cap else {
+                    let originPhase = context.phase
                     let application = try terminateRouteSample(&context, index: index, instant: instant)
+                    routeBoundaryTimeout = .deadline(originPhase)
                     returnedSampleNeedsTerminal = false
                     return application
                 }
@@ -4045,6 +4063,33 @@ final class ControlTaskRegistry: @unchecked Sendable {
             permitsPoisonedRecoveryOwner: true)
     }
 
+    static func controlDeadlineFailure(phase: OutputResourcePhase?) -> PlaybackFailure {
+        let phaseName = phase.map { String(describing: $0) } ?? "unavailable"
+        return .init(
+            code: "playback.control-terminal",
+            userMessage: "播放控制任务超过时间预算，阶段 \(phaseName)，请重新选择频道。",
+            diagnosticCode: "playback.control-terminal.deadline"
+        )
+    }
+
+    /// 仅在控制执行器已解锁 Cell 后调用，将内联路由边界超时对应的真实语义错误
+    /// （ordinaryRoute -> route.unavailable，其余保留过渡前阶段名）发布在自动清理之前。
+    func publishRouteBoundaryTimeout(_ cause: RouteBoundaryTimeoutCause) {
+        precondition(executor.isIsolated)
+        guard let owner = projection({ () -> OutputTransitionOwnerTicket? in
+            guard let context = authority.outputContext, context.poisoned else { return nil }
+            return context.owner
+        }) else { return }
+        let failure: PlaybackFailure
+        switch cause {
+        case .ordinaryRoute:
+            failure = PlaybackController.routeUnavailableFailure
+        case .deadline(let phase):
+            failure = Self.controlDeadlineFailure(phase: phase)
+        }
+        publishOwnedTerminalFailure(owner: owner, failure: failure, permitsPoisonedRecoveryOwner: true)
+    }
+
     /// 任意Cell fail-closed或准确预算终态都通过这一个锁外入口消费原预留owner。
     private func consumeAutomaticTerminal() {
         guard let receiver = terminalReceiver else { return }
@@ -4052,19 +4097,27 @@ final class ControlTaskRegistry: @unchecked Sendable {
         var published = false
         var wake: CheckedContinuation<Void, Never>?
         let cause = executor.safetyIngress.snapshot.failure
-        let detail: String
+        var failure: PlaybackState
         switch cause {
-        case .identitySpaceExhausted: detail = "播放身份编号已耗尽"
-        case .callbackDepthOverflow: detail = "系统回调嵌套深度超出限制"
-        case .invalidEvidence: detail = "播放控制凭证无效"
-        case .clockOverflow: detail = "播放控制时钟计算溢出"
+        case .identitySpaceExhausted:
+            failure = .failed(.init(code: "playback.control-terminal",
+                userMessage: "播放身份编号已耗尽，请重新选择频道。",
+                diagnosticCode: "playback.control-terminal.identitySpaceExhausted"))
+        case .callbackDepthOverflow:
+            failure = .failed(.init(code: "playback.control-terminal",
+                userMessage: "系统回调嵌套深度超出限制，请重新选择频道。",
+                diagnosticCode: "playback.control-terminal.callbackDepthOverflow"))
+        case .invalidEvidence:
+            failure = .failed(.init(code: "playback.control-terminal",
+                userMessage: "播放控制凭证无效，请重新选择频道。",
+                diagnosticCode: "playback.control-terminal.invalidEvidence"))
+        case .clockOverflow:
+            failure = .failed(.init(code: "playback.control-terminal",
+                userMessage: "播放控制时钟计算溢出，请重新选择频道。",
+                diagnosticCode: "playback.control-terminal.clockOverflow"))
         case nil:
-            let phase = outputResourceContextSnapshot().map { String(describing: $0.phase) } ?? "unavailable"
-            detail = "播放控制任务超过时间预算，阶段 \(phase)"
+            failure = .failed(Self.controlDeadlineFailure(phase: outputResourceContextSnapshot()?.phase))
         }
-        var failure = PlaybackState.failed(.init(code: "playback.control-terminal",
-            userMessage: "\(detail)，请重新选择频道。",
-            diagnosticCode: "playback.control-terminal.\(cause.map { String(describing: $0) } ?? "deadline")"))
         let owner: OutputTransitionOwnerTicket? = try? transaction { output in
             guard var context = authority.outputContext, context.poisoned,
                   let reservation = authority.cleanupReservation, reservation.ticket == context.reservation else { return nil }
@@ -6392,7 +6445,13 @@ final class ControlTaskRegistry: @unchecked Sendable {
             return true
         }
 
-        func beginOutputRouteSample(_ observation: RouteObservationTicket, source: ControlTaskTicket, output: inout PlaybackOutputSafetyState) throws -> OutputRouteSampleClaim? {
+        enum RouteSampleBeginResult {
+            case claimed(OutputRouteSampleClaim)
+            case rejected
+            case timedOut(RouteBoundaryTimeoutCause)
+        }
+
+        func beginOutputRouteSample(_ observation: RouteObservationTicket, source: ControlTaskTicket, output: inout PlaybackOutputSafetyState) throws -> RouteSampleBeginResult {
             guard case .pending(var pending) = authority.routeObservationState,
                   pending.ticket == observation, pending.sampler == source, !pending.sampleInFlight,
                   let boundary = routeBoundaryLocked(pending), var context = authority.outputContext,
@@ -6401,11 +6460,11 @@ final class ControlTaskRegistry: @unchecked Sendable {
                   let index = authority.commands.firstIndex(where: { $0?.controlTaskTicket == source }),
                   let record = authority.commands[index], record.slot == .sampler,
                   record.phase == .queued || record.phase == .running,
-                  authority.groups.contains(where: { $0?.ticket == source.group && $0?.sealed == false }) else { return nil }
+                  authority.groups.contains(where: { $0?.ticket == source.group && $0?.sealed == false }) else { return .rejected }
             let instant = self.instant
-            guard routeBoundaryAllowsWorkLocked(boundary, at: instant), parentAllowsWork(context.parentDeadline, at: instant) else {
-                try timeoutOutputRouteBoundaryLocked(context: &context, at: instant, output: &output)
-                return nil
+            if let timeoutCause = routeBoundaryTimeoutCauseLocked(boundary, context: context, at: instant) {
+                let timedOut = try timeoutOutputRouteBoundaryLocked(context: &context, at: instant, output: &output)
+                return timedOut ? .timedOut(timeoutCause) : .rejected
             }
             let claim = OutputRouteSampleClaim(source: source, observation: observation, authority: current)
             pending.sampleInFlight = true
@@ -6413,7 +6472,7 @@ final class ControlTaskRegistry: @unchecked Sendable {
             authority.routeObservationState = .pending(pending)
             authority.routeSampleClaim = claim
             authority.commands[index]?.phase = .running
-            return claim
+            return .claimed(claim)
         }
 
         func currentOutputRouteAuthorityLocked() -> PlaybackRouteAuthorityIdentity? {
@@ -6442,22 +6501,54 @@ final class ControlTaskRegistry: @unchecked Sendable {
                 return stage.budget.inheritedRouteAvailabilityConstraint?.ordinaryAbsolute.map { instant < $0.deadlineInstant } ?? true
             }    }
 
+        func routeBoundaryTimeoutCauseLocked(
+            _ boundary: OutputRouteAvailabilityBoundary,
+            context: OutputResourceContext,
+            at instant: UInt64
+        ) -> RouteBoundaryTimeoutCause? {
+            switch boundary {
+            case .ordinary(let deadline):
+                if instant >= deadline.deadlineInstant { return .ordinaryRoute }
+            case .postConfiguration(let transition, let identity):
+                guard let stage = authority.postConfigurationRouteState,
+                      stage.budget.configurationTransitionIdentity == transition,
+                      stage.budget.stageIdentity == identity,
+                      let elapsed = stage.effectiveElapsed(at: instant) else {
+                    return .deadline(context.phase)
+                }
+                if elapsed >= stage.budget.maximumEffectiveDuration {
+                    return .deadline(context.phase)
+                }
+                if let ordinary = stage.budget.inheritedRouteAvailabilityConstraint?.ordinaryAbsolute,
+                   instant >= ordinary.deadlineInstant {
+                    return .ordinaryRoute
+                }
+            }
+            if !parentAllowsWork(context.parentDeadline, at: instant) {
+                return .deadline(context.phase)
+            }
+            return nil
+        }
+
+        @discardableResult
         func timeoutOutputRouteBoundaryLocked(contextNonce: UInt64, at instant: UInt64,
-            output: inout PlaybackOutputSafetyState) throws {
-            guard var context = authority.outputContext, context.contextNonce == contextNonce else { return }
-            try timeoutOutputRouteBoundaryLocked(context: &context, at: instant, output: &output)
+            output: inout PlaybackOutputSafetyState) throws -> Bool {
+            guard var context = authority.outputContext, context.contextNonce == contextNonce else { return false }
+            return try timeoutOutputRouteBoundaryLocked(context: &context, at: instant, output: &output)
         }
 
         /// 借用已准确校验的原context；begin提交以后不以caller旧副本覆盖Authority的poison/清理状态。
+        @discardableResult
         func timeoutOutputRouteBoundaryLocked(context: inout OutputResourceContext, at instant: UInt64,
-            output: inout PlaybackOutputSafetyState) throws {
+            output: inout PlaybackOutputSafetyState) throws -> Bool {
             guard try beginOutputTransitionLocked(context: &context, reason: .terminal,
-                anchorInstant: instant, teardown: true, sourceActivation: nil, output: &output) != nil else { return }
+                anchorInstant: instant, teardown: true, sourceActivation: nil, output: &output) != nil else { return false }
             authority.outputContext?.poisoned = true
             authority.routeStabilityCandidate = nil
             authority.stableRouteCommit = nil
             authority.registeredPostConfigurationProof = nil
-            output.routeObservationGateOpen = false    }
+            output.routeObservationGateOpen = false
+            return true    }
 
         func parentAllowsWork(_ parent: CurrentPlaybackOperationDeadlineTicket?, at instant: UInt64) -> Bool {
             guard let parent else { return false }
@@ -7767,7 +7858,8 @@ final class ControlTaskRegistry: @unchecked Sendable {
     }
 
     func commitAcquisitionRelayAndContext(_ expected: OutputAcquisitionCommitToken) throws -> OutputAcquisitionCommitResult {
-        try transaction(operationDescriptor: .resourceOwnership) { output in
+        defer { notifyPlaybackProgress() }
+        return try transaction(operationDescriptor: .resourceOwnership) { output in
             guard try !expireOutputAcquisitionLocked(output: &output) else { return .rejected }
             if case .acquiringLease(var context, .readyToCommit(.inactive(let acquired, let receipt))) = authority.resourceState {
                 return try commitInactiveAcquisitionLocked(expected, context: &context, acquired: acquired, receipt: receipt, output: &output)
@@ -7982,72 +8074,91 @@ final class ControlTaskRegistry: @unchecked Sendable {
     }
 
     func armOutputRouteStability(observation: RouteObservationTicket) throws -> RouteStabilityTicket? {
-        try transaction(operationDescriptor: .resourceOwnership) { output in
-            guard var candidate = authority.routeStabilityCandidate, candidate.observation == observation,
-                  candidate.authority == currentOutputRouteAuthorityLocked(),
-                  routeCandidateCanConfirmLocked(candidate, output: output),
-                  let context = authority.outputContext else { return nil }
-            let instant = monotonicClock.nowNanoseconds
-            guard routeBoundaryAllowsWorkLocked(candidate.boundary, at: instant), parentAllowsWork(context.parentDeadline, at: instant) else {
-                try timeoutOutputRouteBoundaryLocked(contextNonce: context.contextNonce, at: instant, output: &output)
-                return nil
+        try executor.sync {
+            var timeoutCause: RouteBoundaryTimeoutCause?
+            let ticket: RouteStabilityTicket? = try transaction(operationDescriptor: .resourceOwnership) { output in
+                guard var candidate = authority.routeStabilityCandidate, candidate.observation == observation,
+                      candidate.authority == currentOutputRouteAuthorityLocked(),
+                      routeCandidateCanConfirmLocked(candidate, output: output),
+                      let context = authority.outputContext else { return nil }
+                let instant = monotonicClock.nowNanoseconds
+                if let cause = routeBoundaryTimeoutCauseLocked(candidate.boundary, context: context, at: instant) {
+                    if try timeoutOutputRouteBoundaryLocked(contextNonce: context.contextNonce, at: instant, output: &output) {
+                        timeoutCause = cause
+                    }
+                    return nil
+                }
+                if let ticket = candidate.stabilityTicket { return ticket }
+                let (deadline, overflow) = candidate.firstMatchingSampleInstant.addingReportingOverflow(120_000_000)
+                guard !overflow else { throw PlaybackSafetyFailure.clockOverflow }
+                let ticket = RouteStabilityTicket(observation: observation, authority: candidate.authority,
+                    source: candidate.source, anchorInstant: candidate.firstMatchingSampleInstant,
+                    deadlineInstant: deadline, nonce: try allocator.next(in: .nonce))
+                candidate.arm = .init(deadlineInstant: ticket.deadlineInstant, nonce: ticket.nonce)
+                authority.routeStabilityCandidate = candidate
+                return ticket
             }
-            if let ticket = candidate.stabilityTicket { return ticket }
-            let (deadline, overflow) = candidate.firstMatchingSampleInstant.addingReportingOverflow(120_000_000)
-            guard !overflow else { throw PlaybackSafetyFailure.clockOverflow }
-            let ticket = RouteStabilityTicket(observation: observation, authority: candidate.authority,
-                source: candidate.source, anchorInstant: candidate.firstMatchingSampleInstant,
-                deadlineInstant: deadline, nonce: try allocator.next(in: .nonce))
-            candidate.arm = .init(deadlineInstant: ticket.deadlineInstant, nonce: ticket.nonce)
-            authority.routeStabilityCandidate = candidate
+            if let timeoutCause {
+                publishRouteBoundaryTimeout(timeoutCause)
+                notifyPlaybackProgress()
+            }
             return ticket
         }
     }
 
     func commitOutputRouteStability(_ ticket: RouteStabilityTicket) throws -> StableRouteCommitIdentity? {
         defer { notifyPlaybackProgress() }
-        return try transaction(operationDescriptor: .resourceOwnership) { output in
-            guard let candidate = authority.routeStabilityCandidate, candidate.stabilityTicket == ticket,
-                  ticket.authority == currentOutputRouteAuthorityLocked(),
-                  routeCandidateCanConfirmLocked(candidate, output: output),
-                  !authority.snapshot.interruptionVeto, var context = authority.outputContext,
-                  context.disposition != .releaseAfterTeardown, !context.poisoned,
-                  let index = authority.commands.firstIndex(where: { $0?.controlTaskTicket == ticket.source }),
-                  authority.commands[index]?.phase == .terminal(.completed), authority.commands[index]?.resultClaimed == true else { return nil }
-            let instant = monotonicClock.nowNanoseconds
-            guard routeBoundaryAllowsWorkLocked(candidate.boundary, at: instant), parentAllowsWork(context.parentDeadline, at: instant) else {
-                try timeoutOutputRouteBoundaryLocked(contextNonce: context.contextNonce, at: instant, output: &output)
-                return nil
-            }
-            guard instant >= ticket.deadlineInstant else { return nil }
-            if isClosedAirPlayPolicyCandidateLocked(candidate) {
-                guard try beginOutputTransitionLocked(context: &context, reason: .terminal,
-                    anchorInstant: instant, teardown: true, sourceActivation: nil, output: &output) != nil else {
-                    throw PlaybackSafetyFailure.invalidEvidence
+        return try executor.sync {
+            var timeoutCause: RouteBoundaryTimeoutCause?
+            let commit: StableRouteCommitIdentity? = try transaction(operationDescriptor: .resourceOwnership) { output in
+                guard let candidate = authority.routeStabilityCandidate, candidate.stabilityTicket == ticket,
+                      ticket.authority == currentOutputRouteAuthorityLocked(),
+                      routeCandidateCanConfirmLocked(candidate, output: output),
+                      !authority.snapshot.interruptionVeto, var context = authority.outputContext,
+                      context.disposition != .releaseAfterTeardown, !context.poisoned,
+                      let index = authority.commands.firstIndex(where: { $0?.controlTaskTicket == ticket.source }),
+                      authority.commands[index]?.phase == .terminal(.completed), authority.commands[index]?.resultClaimed == true else { return nil }
+                let instant = monotonicClock.nowNanoseconds
+                if let cause = routeBoundaryTimeoutCauseLocked(candidate.boundary, context: context, at: instant) {
+                    if try timeoutOutputRouteBoundaryLocked(contextNonce: context.contextNonce, at: instant, output: &output) {
+                        timeoutCause = cause
+                    }
+                    return nil
                 }
-                authority.outputContext?.poisoned = true
+                guard instant >= ticket.deadlineInstant else { return nil }
+                if isClosedAirPlayPolicyCandidateLocked(candidate) {
+                    guard try beginOutputTransitionLocked(context: &context, reason: .terminal,
+                        anchorInstant: instant, teardown: true, sourceActivation: nil, output: &output) != nil else {
+                        throw PlaybackSafetyFailure.invalidEvidence
+                    }
+                    authority.outputContext?.poisoned = true
+                    authority.routeStabilityCandidate = nil
+                    authority.stableRouteCommit = nil
+                    authority.registeredPostConfigurationProof = nil
+                    output.routeObservationGateOpen = false
+                    throw PlaybackBackendSelectionError.airPlayLongFormUnavailable
+                }
+                if case .postConfiguration = candidate.boundary {
+                    return try commitResetRouteStabilityLocked(ticket, context: &context, sourceIndex: index,
+                        outputTiming: candidate.outputTiming, output: &output)
+                }
+                guard ticket.authority.configurationTransitionIdentity == nil, ticket.authority.postConfigurationStageIdentity == nil,
+                      ticket.authority.systemOpenConfigurationGeneration == authority.currentConfigurationGeneration,
+                      context.pendingReset == nil else { return nil }
+                let commit = StableRouteCommitIdentity(epoch: try allocator.next(in: .routeCommit),
+                    authority: ticket.authority, outputTiming: candidate.outputTiming)
+                context.audioAdmissionFenceRevision = ticket.authority.audioAdmissionFenceRevision
+                authority.outputContext = context
+                authority.stableRouteCommit = commit
                 authority.routeStabilityCandidate = nil
-                authority.stableRouteCommit = nil
-                authority.registeredPostConfigurationProof = nil
-                output.routeObservationGateOpen = false
-                throw PlaybackBackendSelectionError.airPlayLongFormUnavailable
+                authority.routeObservationState = .open(ticket.authority)
+                authority.commands[index] = nil
+                output.routeObservationGateOpen = true
+                return commit
             }
-            if case .postConfiguration = candidate.boundary {
-                return try commitResetRouteStabilityLocked(ticket, context: &context, sourceIndex: index,
-                    outputTiming: candidate.outputTiming, output: &output)
+            if let timeoutCause {
+                publishRouteBoundaryTimeout(timeoutCause)
             }
-            guard ticket.authority.configurationTransitionIdentity == nil, ticket.authority.postConfigurationStageIdentity == nil,
-                  ticket.authority.systemOpenConfigurationGeneration == authority.currentConfigurationGeneration,
-                  context.pendingReset == nil else { return nil }
-            let commit = StableRouteCommitIdentity(epoch: try allocator.next(in: .routeCommit),
-                authority: ticket.authority, outputTiming: candidate.outputTiming)
-            context.audioAdmissionFenceRevision = ticket.authority.audioAdmissionFenceRevision
-            authority.outputContext = context
-            authority.stableRouteCommit = commit
-            authority.routeStabilityCandidate = nil
-            authority.routeObservationState = .open(ticket.authority)
-            authority.commands[index] = nil
-            output.routeObservationGateOpen = true
             return commit
         }
     }
@@ -8217,9 +8328,17 @@ final class ControlTaskRegistry: @unchecked Sendable {
         AudioSessionLockedOperations(authority: authority, allocator: allocator, instant: monotonicClock.nowNanoseconds).routeBoundaryAllowsWorkLocked(boundary, at: instant)
     }
 
+    private func routeBoundaryTimeoutCauseLocked(_ boundary: OutputRouteAvailabilityBoundary,
+        context: OutputResourceContext, at instant: UInt64) -> RouteBoundaryTimeoutCause? {
+        AudioSessionLockedOperations(authority: authority, allocator: allocator, instant: monotonicClock.nowNanoseconds)
+            .routeBoundaryTimeoutCauseLocked(boundary, context: context, at: instant)
+    }
+
+    @discardableResult
     private func timeoutOutputRouteBoundaryLocked(contextNonce: UInt64, at instant: UInt64,
-        output: inout PlaybackOutputSafetyState) throws {
-        try AudioSessionLockedOperations(authority: authority, allocator: allocator, instant: monotonicClock.nowNanoseconds).timeoutOutputRouteBoundaryLocked(contextNonce: contextNonce, at: instant, output: &output)
+        output: inout PlaybackOutputSafetyState) throws -> Bool {
+        try AudioSessionLockedOperations(authority: authority, allocator: allocator, instant: monotonicClock.nowNanoseconds)
+            .timeoutOutputRouteBoundaryLocked(contextNonce: contextNonce, at: instant, output: &output)
     }
 
     private func commitResetRouteStabilityLocked(_ ticket: RouteStabilityTicket, context: inout OutputResourceContext, sourceIndex: Int,
@@ -9995,3 +10114,57 @@ final class ControlTaskRegistry: @unchecked Sendable {
         try AudioSessionLockedOperations(authority: authority, allocator: allocator, instant: monotonicClock.nowNanoseconds).timeoutResetPreRouteLocked(context: &context, state: &state, elapsed: elapsed, instant: instant, output: &output)
     }
 }
+
+#if DEBUG
+extension ControlTaskRegistry {
+    var debugCommandSlots: [OwnedPostIngressControlCommand?] {
+        executor.sync { authority.commands }
+    }
+
+    var debugActiveCommandRecords: [OwnedPostIngressControlCommand] {
+        executor.sync { authority.commands.compactMap { $0 } }
+    }
+
+    var debugHasAudioSessionPermitInFlight: Bool {
+        executor.sync { authority.audioSessionPermit != nil }
+    }
+
+    var debugAudioSessionPermitInfo: (recordNonce: UInt64, operation: AudioSessionBlockingCallOperation)? {
+        executor.sync {
+            authority.audioSessionPermit.map { ($0.recordNonce, $0.operation) }
+        }
+    }
+
+    var debugOrdinaryRouteDeadlineArm: RouteUnavailableDeadlineArmTicket? {
+        executor.sync {
+            guard case .pending(let pending) = authority.routeObservationState else { return nil }
+            return pending.ordinaryDeadlineState?.arm
+        }
+    }
+
+    var debugActiveGroupCount: Int {
+        executor.sync { authority.groups.compactMap { $0 }.count }
+    }
+
+    var debugHasArmedRouteStabilityCandidate: Bool {
+        executor.sync { authority.routeStabilityCandidate?.stabilityTicket != nil }
+    }
+
+    var debugAuthoritySafetySnapshot: PlaybackSafetySnapshot {
+        executor.sync { authority.snapshot }
+    }
+
+    var debugPublicStreamSubscriptionCounts: (state: Int, media: Int) {
+        executor.sync {
+            (
+                state: authority.stateSubscription != nil ? 1 : 0,
+                media: authority.mediaSubscription != nil ? 1 : 0
+            )
+        }
+    }
+
+    var debugDeadlineScheduler: PlaybackDeadlineScheduler? {
+        executor.sync { deadlineScheduler }
+    }
+}
+#endif

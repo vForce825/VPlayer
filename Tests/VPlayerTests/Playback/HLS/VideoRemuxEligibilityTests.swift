@@ -1076,7 +1076,7 @@ private func eligibilityTrack(
 }
 
 private func eligibilityH264SPS() -> Data {
-    var bits = EligibilityBitWriter()
+    var bits = BitstreamTestWriter()
     bits.write(100, count: 8) // High profile
     bits.write(0, count: 8) // constraint flags
     bits.write(40, count: 8) // Level 4.0
@@ -1105,7 +1105,7 @@ private func eligibilityH264SPS() -> Data {
 }
 
 private func eligibilityH264PPS() -> Data {
-    var bits = EligibilityBitWriter()
+    var bits = BitstreamTestWriter()
     bits.writeUE(0) // pic_parameter_set_id
     bits.writeUE(0) // seq_parameter_set_id
     bits.write(0, count: 1) // entropy_coding_mode_flag
@@ -1125,7 +1125,7 @@ private func eligibilityH264PPS() -> Data {
 }
 
 private func eligibilityH264Slice() -> Data {
-    var bits = EligibilityBitWriter()
+    var bits = BitstreamTestWriter()
     bits.writeUE(0) // first_mb_in_slice
     bits.writeUE(2) // I slice
     bits.writeUE(0) // pic_parameter_set_id
@@ -1133,65 +1133,11 @@ private func eligibilityH264Slice() -> Data {
 }
 
 private func eligibilityAnnexB(_ units: [Data]) -> Data {
-    var result = Data()
-    for unit in units {
-        result.append(contentsOf: [0, 0, 0, 1])
-        result.append(unit)
-    }
-    return result
+    BitstreamTestWriter.annexB(units)
 }
 
 private func eligibilityH264NAL(header: UInt8, rbsp: Data) -> Data {
-    var result = Data([header])
-    var zeroCount = 0
-    for byte in rbsp {
-        if zeroCount >= 2, byte <= 3 {
-            result.append(3)
-            zeroCount = 0
-        }
-        result.append(byte)
-        zeroCount = byte == 0 ? zeroCount + 1 : 0
-    }
-    return result
-}
-
-private struct EligibilityBitWriter {
-    private var bytes: [UInt8] = []
-    private var current: UInt8 = 0
-    private var usedBits = 0
-
-    mutating func write(_ value: UInt64, count: Int) {
-        precondition((0...64).contains(count))
-        for shift in stride(from: count - 1, through: 0, by: -1) {
-            current = (current << 1) | UInt8((value >> UInt64(shift)) & 1)
-            usedBits += 1
-            if usedBits == 8 {
-                bytes.append(current)
-                current = 0
-                usedBits = 0
-            }
-        }
-    }
-
-    mutating func writeUE(_ value: UInt32) {
-        let codeNumber = UInt64(value) + 1
-        let bitCount = 64 - codeNumber.leadingZeroBitCount
-        if bitCount > 1 { write(0, count: bitCount - 1) }
-        write(codeNumber, count: bitCount)
-    }
-
-    mutating func writeSE(_ value: Int32) {
-        let magnitude = UInt64(value >= 0 ? Int64(value) : -Int64(value))
-        let codeNumber = value > 0 ? magnitude * 2 - 1 : magnitude * 2
-        precondition(codeNumber <= UInt64(UInt32.max))
-        writeUE(UInt32(codeNumber))
-    }
-
-    mutating func finishRBSP() -> Data {
-        write(1, count: 1)
-        if usedBits != 0 { write(0, count: 8 - usedBits) }
-        return Data(bytes)
-    }
+    BitstreamTestWriter.makeH264NAL(header: header, rbsp: rbsp)
 }
 
 private func remuxEvidence(

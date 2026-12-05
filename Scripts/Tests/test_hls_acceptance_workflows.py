@@ -133,7 +133,7 @@ class WorkflowContracts(unittest.TestCase):
         text=(ROOT/'.github/workflows/macos-ci.yml').read_text()
         self.assertIn('python3 Scripts/Tests/test_airplay_output_mode_contract.py',text)
         sanitizer=text.split('  sanitizer-validation:',1)[1].split('  artifact-validation:',1)[0]
-        self.assertIn('-only-testing:VPlayerTests/Task9RuntimeCapacityTests/testPipelineAirPlayOutputMetadataFitsAndRoundTripsInExistingFixedSlot',sanitizer)
+        self.assertIn('-only-testing:VPlayerTests/ControlEventRingBufferTests/testPipelineAirPlayOutputMetadataFitsAndRoundTripsInExistingFixedSlot',sanitizer)
         self.assertNotIn('testSourceAndPlannedPathAreExplicitWithoutReadinessClaims',text)
 
     def test_strict_http_keeps_fixture_gates_and_adds_bounded_native_smoke_coverage(self):
@@ -197,7 +197,7 @@ class WorkflowContracts(unittest.TestCase):
             'VPlayerTests/NativeHLSAdapterLifecycleTests/testNativeOutputProjectionRejectsRetiredSourceGeneration',
             'VPlayerTests/NativeHLSAdapterLifecycleTests/testSameBackendRecoveryRequiresFreshPhysicalItemAndRejectsLateOldOwner',
             'VPlayerTests/NativeHLSAdapterLifecycleTests/testNativeMetadataChangesReachControllerStreamAndPauseInvalidatesSameLifecycle',
-            'VPlayerTests/Task9RuntimeCapacityTests/testPipelineAirPlayOutputMetadataFitsAndRoundTripsInExistingFixedSlot',
+            'VPlayerTests/ControlEventRingBufferTests/testPipelineAirPlayOutputMetadataFitsAndRoundTripsInExistingFixedSlot',
             'VPlayerTests/HLSAVPlayerBackendTests/testProductionHLSMediaInformationReplaysWhilePausedAndRejectsStoppedScope',
             'VPlayerTests/HLSAVPlayerBackendTests/testProductionHLSChannelReplacementRejectsOldRefreshAndClearThenPublishesAudioOnlyOutput',
             'VPlayerTests/HLSAVPlayerBackendTests/testProductionHLSRouteHandoffClearsMediaAndRejectsOldCallbacksAfterSampleBuffer',
@@ -245,8 +245,8 @@ class WorkflowContracts(unittest.TestCase):
             'VPlayerTests/HLSCompatibilityProbeTests/testSourceSPSColorSeparatesKnownUnspecifiedAndExplicitUnsupportedCodes',
             'VPlayerTests/HLSPlaybackPlanTests/testRec601KeepsNativeOrProxyWithoutEnteringGeneratedColorPipeline',
             'VPlayerTests/HLSPlaybackPlanTests/testRec601NativeColorDoesNotWidenMixedGamutsOrHDR',
-            'VPlayerTests/NativeHLSSelectedVideoFormatTests/testRec601SelectedAppearanceUsesCoreVideoAliasesAndKeepsSourceCodes',
-            'VPlayerTests/NativeHLSSelectedVideoFormatTests/testSourceRec601MetadataCannotEnterSharedGeneratedFormatBuilder',
+            'VPlayerTests/NativeHLSCapabilitiesTests/testRec601SelectedAppearanceUsesCoreVideoAliasesAndKeepsSourceCodes',
+            'VPlayerTests/NativeHLSCapabilitiesTests/testSourceRec601MetadataCannotEnterSharedGeneratedFormatBuilder',
             'VPlayerTests/VideoAccessUnitInspectorTests/testRec601HEVCSourceFactsKeepCodesWhileGeneratedInspectionRejectsThem',
             'VPlayerTests/VideoAccessUnitInspectorTests/testExplicitUnsupportedVUIColorEnumsCannotUseFrozenFallback',
             'VPlayerTests/VideoAccessUnitInspectorTests/testHEVCAlternativeTransferSEIRejectsMalformedUnknownAndConflictingValues',
@@ -265,8 +265,8 @@ class WorkflowContracts(unittest.TestCase):
             'VPlayerTests/HLSPublisherTests/testAudioProgramDateTimePreservesOldEpochCoordinatesAfterWriterReplacement',
             'VPlayerTests/HLSPublisherTests/testFrozenDeclarationsAndPDTStayStableAcrossSlidingAndNewItemChangesURI',
             'VPlayerTests/SourceAACPublicationTests/testSourceAACProgramDateTimeUsesAcceptedCallbackCoordinatesInTheAnchorDomain',
-            'VPlayerTests/AudioRenderPipelineTests/testTask22FCAllocationAdmissionReservesBeforeNativeCopiesAndReleasesAtFreePoints',
-            'VPlayerTests/AudioRenderPipelineTests/testTask22FCNativeAllocationFailureAndFailedPushCannotMasqueradeAsEOFTail',
+            'VPlayerTests/FFmpegPCMAudioDecoderTests/testNativeCAllocationAdmissionReservesBeforeCopiesAndReleasesAtFreePoints',
+            'VPlayerTests/FFmpegPCMAudioDecoderTests/testNativeCAllocationFailureAndFailedPushCannotMasqueradeAsEOFTail',
             'VPlayerTests/HLSTimelineTests',
         ])
         self.assertIn('        timeout-minutes: 30\n',step)

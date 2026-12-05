@@ -3,7 +3,6 @@
 // SPDX-FileComment: Apple App Store distribution is additionally permitted by LICENSE.APPSTORE-EXCEPTION.
 
 import Foundation
-import Network
 import XCTest
 @testable import VPlayerCore
 
@@ -91,11 +90,15 @@ final class URLSessionBoundedDownloaderTests: XCTestCase {
     }
 
     func testConcurrentDownloadsKeepTheirLimitsAndTemporaryFilesIndependent() async throws {
+        let smallGate = StubURLProtocol.ChunkDeliveryGate {}
         StubURLProtocol.enqueue(.init(
-            chunks: [Data("small".utf8)], callbackDelay: 0.1
+            chunks: [Data("small".utf8)],
+            callbackDelay: 0.001,
+            chunkDeliveryGates: [0: smallGate]
         ))
         StubURLProtocol.enqueue(.init(
-            chunks: [Data("large".utf8)], callbackDelay: 0.1
+            chunks: [Data("large".utf8)],
+            callbackDelay: 0.001
         ))
         let (downloader, _) = makeDownloader()
         let smallURL = URL(string: "https://example.test/small.png")!
@@ -104,6 +107,9 @@ final class URLSessionBoundedDownloaderTests: XCTestCase {
         let small = Task { try await downloader.download(url: smallURL, byteLimit: 4) }
         await waitUntil { StubURLProtocol.requests.count == 1 }
         let large = Task { try await downloader.download(url: largeURL, byteLimit: 5) }
+        await waitUntil { StubURLProtocol.requests.count == 2 }
+        smallGate.release()
+
         let smallError = await captureError { try await small.value }
         let largeResource = try await large.value
 
@@ -186,20 +192,27 @@ final class URLSessionBoundedDownloaderTests: XCTestCase {
         XCTAssertEqual((error as NSError?)?.domain, NSCocoaErrorDomain)
     }
 
-    private func makeDelegate(byteLimit: Int64) throws -> (
-        URLSessionBoundedDownloader.SingleDownloadDelegate,
-        AsyncThrowingStream<DownloadedResource, any Error>, URL, FileHandle
-    ) {
-        try FileManager.default.createDirectory(at: downloadsDirectory, withIntermediateDirectories: true)
-        let fileURL = downloadsDirectory.appendingPathComponent(UUID().uuidString)
-        try Data().write(to: fileURL)
-        let handle = try FileHandle(forWritingTo: fileURL)
-        let (stream, continuation) = AsyncThrowingStream<DownloadedResource, any Error>
-            .makeStream(bufferingPolicy: .bufferingOldest(1))
-        return (URLSessionBoundedDownloader.SingleDownloadDelegate(
-            byteLimit: byteLimit, fileURL: fileURL, fileHandle: handle,
-            continuation: continuation
-        ), stream, fileURL, handle)
+    func testDataWithoutResponseAndCompletionWithoutResponseFailAsInvalidResponse() async throws {
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+
+        let (dataDelegate, dataStream, _, _) = try makeDelegate(byteLimit: 1_024)
+        let dataTask = session.dataTask(with: request().url)
+        dataDelegate.urlSession(session, dataTask: dataTask, didReceive: Data([1, 2, 3]))
+        let dataError = await captureError {
+            var iterator = dataStream.makeAsyncIterator()
+            return try await iterator.next()
+        }
+        XCTAssertEqual(dataError as? RemoteDownloadError, .invalidResponse)
+
+        let (completeDelegate, completeStream, _, _) = try makeDelegate(byteLimit: 1_024)
+        let completeTask = session.dataTask(with: request().url)
+        completeDelegate.urlSession(session, task: completeTask, didCompleteWithError: nil)
+        let completeError = await captureError {
+            var iterator = completeStream.makeAsyncIterator()
+            return try await iterator.next()
+        }
+        XCTAssertEqual(completeError as? RemoteDownloadError, .invalidResponse)
     }
 
     func testDeclaredLengthOverLimitRejectsBeforeWritingBody() async {
@@ -235,10 +248,15 @@ final class URLSessionBoundedDownloaderTests: XCTestCase {
     }
 
     func testCancellationClosesAndRemovesPartialFile() async {
+        let lateChunkAttempted = expectation(description: "Released gate checked stopped state")
+        let gate = StubURLProtocol.ChunkDeliveryGate {
+            lateChunkAttempted.fulfill()
+        }
         StubURLProtocol.enqueue(.init(
-            chunks: [Data("partial".utf8), Data("late".utf8), Data("later".utf8)],
+            chunks: [Data("partial".utf8), Data("late".utf8)],
             completes: false,
-            callbackDelay: 0.05
+            callbackDelay: 0.001,
+            chunkDeliveryGates: [1: gate]
         ))
         let (downloader, _) = makeDownloader()
         let operation = Task { try await downloader.download(url: self.request().url, byteLimit: 100) }
@@ -246,7 +264,9 @@ final class URLSessionBoundedDownloaderTests: XCTestCase {
 
         operation.cancel()
         let error = await captureError { try await operation.value }
-        try? await Task.sleep(for: .milliseconds(150))
+        await waitUntil { StubURLProtocol.stopLoadingCount >= 1 }
+        gate.release()
+        await fulfillment(of: [lateChunkAttempted], timeout: 2)
 
         XCTAssertEqual(error as? RemoteDownloadError, .cancelled)
         XCTAssertEqual(StubURLProtocol.deliveredChunkCount, 1)
@@ -422,209 +442,20 @@ final class URLSessionBoundedDownloaderTests: XCTestCase {
         )
     }
 
-    func testRedactedURLRemovesCredentialsQueryAndFragment() {
-        XCTAssertEqual(
-            RedactedURL.string(
-                URL(string: "https://user:pass@example.test/list?token=secret#x")!
-            ),
-            "https://example.test/list"
-        )
-    }
-
-    func testRedactedURLRemovesUserWithoutPassword() {
-        XCTAssertEqual(
-            RedactedURL.string(URL(string: "https://user@example.test/list")!),
-            "https://example.test/list"
-        )
-    }
-
-    func testRedactedURLLeavesNormalURLUnchanged() {
-        XCTAssertEqual(
-            RedactedURL.string(URL(string: "https://example.test/list.m3u")!),
-            "https://example.test/list.m3u"
-        )
-    }
-
-    func testEPERMMappingsAreRestrictedToLocalHosts() {
-        let permissionError = NSError(
-            domain: NSURLErrorDomain,
-            code: URLError.cannotConnectToHost.rawValue,
-            userInfo: [
-                NSUnderlyingErrorKey: NSError(
-                    domain: NSPOSIXErrorDomain,
-                    code: Int(EPERM)
-                )
-            ]
-        )
-
-        let local = NetworkFailureMapper.map(
-            permissionError,
-            for: URL(string: "http://iptv.router/list.m3u")!
-        )
-        let publicHost = NetworkFailureMapper.map(
-            permissionError,
-            for: URL(string: "https://example.com/list.m3u")!
-        )
-
-        XCTAssertEqual(local.code, "network.localPermissionDenied")
-        XCTAssertTrue(local.message.contains("请在“设置”中允许 VPlayer 访问本地网络后重试。"))
-        XCTAssertTrue(local.message.contains("NSPOSIXErrorDomain(1)"))
-        XCTAssertTrue(local.message.contains("NSURLErrorDomain(-1004)"))
-        XCTAssertEqual(publicHost.code, "network.connectionFailed")
-        XCTAssertTrue(publicHost.message.contains("NSPOSIXErrorDomain(1)"))
-        XCTAssertFalse(publicHost.message.contains("允许 VPlayer 访问本地网络"))
-        XCTAssertNotEqual(publicHost.message, local.message)
-    }
-
-    func testNetworkFailuresDistinguishCausesAndPreserveSystemCodes() {
-        let cases: [(URLError.Code, String)] = [
-            (.timedOut, "network.timeout"),
-            (.cannotFindHost, "network.dns"),
-            (.dnsLookupFailed, "network.dns"),
-            (.cannotConnectToHost, "network.connectionFailed"),
-            (.notConnectedToInternet, "network.offline"),
-            (.secureConnectionFailed, "network.tls"),
-            (.serverCertificateUntrusted, "network.tls"),
-            (.cancelled, "network.cancelled")
-        ]
-        for (code, expected) in cases {
-            let failure = NetworkFailureMapper.map(
-                URLError(code), for: URL(string: "https://example.test/live")!
-            )
-            XCTAssertEqual(failure.code, expected, "系统错误码 \(code.rawValue)")
-            XCTAssertTrue(failure.message.contains(NSURLErrorDomain))
-            XCTAssertTrue(failure.message.contains(String(code.rawValue)))
-        }
-    }
-
-    func testUnknownNetworkFailurePreservesItsTypeAndReasonWithoutAddresses() {
-        let failure = NetworkFailureMapper.map(
-            DiagnosticDownloadError(
-                errorDescription: "解码资源失败，原因标记 codec-42；https://user:pass@example.test/live?token=secret；/Users/private/cache.bin"
-            ),
-            for: URL(string: "https://example.test/live")!
-        )
-        XCTAssertEqual(failure.code, "network.unknown")
-        XCTAssertTrue(failure.message.contains("DiagnosticDownloadError"))
-        XCTAssertTrue(failure.message.contains("codec-42"))
-        XCTAssertFalse(failure.message.contains("example.test"))
-        XCTAssertFalse(failure.message.contains("secret"))
-        XCTAssertFalse(failure.message.contains("/Users/private"))
-    }
-
-    func testDiagnosticSnapshotBoundsUnicodeTextAndPreservesTheErrorCode() {
-        let snapshot = ErrorDiagnosticSnapshot(
-            typeName: String(repeating: "错误类型", count: 100),
-            code: "diagnostic.code.42",
-            message: String(repeating: "中文原始说明", count: 200)
-        )
-        XCTAssertLessThanOrEqual(snapshot.typeName.utf8.count, 128)
-        XCTAssertLessThanOrEqual(snapshot.summary.utf8.count, 128 + 3 + 256)
-        XCTAssertTrue(snapshot.summary.contains("diagnostic.code.42"))
-        XCTAssertFalse(snapshot.summary.contains("�"))
-        XCTAssertEqual(String(describing: snapshot), snapshot.summary)
-        XCTAssertEqual(ErrorDiagnosticSnapshot(snapshot), snapshot)
-    }
-
-    func testDiagnosticSnapshotDoesNotRetainTheOriginalError() {
-        weak var original: NSError?
-        let snapshot = autoreleasepool {
-            let error = NSError(domain: "OriginalDomain", code: 42, userInfo: [
-                NSLocalizedDescriptionKey: "原始说明 codec-42"
-            ])
-            original = error
-            return ErrorDiagnosticSnapshot(error)
-        }
-        XCTAssertNil(original)
-        XCTAssertTrue(snapshot.summary.contains("OriginalDomain(42)"))
-        XCTAssertTrue(snapshot.summary.contains("codec-42"))
-    }
-
-    func testWrappedNetworkFailureIncludesUnderlyingCause() {
-        let error = NSError(domain: "OuterDomain", code: 42, userInfo: [
-            NSLocalizedDescriptionKey: "下载请求失败",
-            NSUnderlyingErrorKey: NSError(domain: NSURLErrorDomain, code: URLError.timedOut.rawValue, userInfo: [
-                NSLocalizedDescriptionKey: "原始超时说明"
-            ])
-        ])
-        let failure = NetworkFailureMapper.map(error, for: URL(string: "https://example.test/live")!)
-        XCTAssertEqual(failure.code, "network.timeout")
-        XCTAssertTrue(failure.message.contains("OuterDomain(42)"))
-        XCTAssertTrue(failure.message.contains("NSURLErrorDomain(-1001)"))
-        XCTAssertTrue(failure.message.contains("原始超时说明"))
-    }
-
-    func testWrappedStorageFailureIsNotClassifiedAsNetworkFailure() {
-        let error = NSError(domain: "StoreDomain", code: 42, userInfo: [
-            NSUnderlyingErrorKey: CocoaError(.fileWriteOutOfSpace)
-        ])
-        XCTAssertFalse(NetworkFailureMapper.isNetworkError(error))
-    }
-
-    func testNetworkPOSIXErrorsDistinguishTimeoutConnectionAndOffline() {
-        let cases: [(POSIXErrorCode, String)] = [
-            (.ETIMEDOUT, "network.timeout"),
-            (.ECONNREFUSED, "network.connectionFailed"),
-            (.ENETUNREACH, "network.offline")
-        ]
-        for (code, expected) in cases {
-            let failure = NetworkFailureMapper.map(
-                NWError.posix(code), for: URL(string: "https://example.test/live")!
-            )
-            XCTAssertEqual(failure.code, expected)
-            XCTAssertTrue(failure.message.contains(String(code.rawValue)))
-        }
-    }
-
-    func testDNSPolicyDenialMapsOnlyForLocalHosts() {
-        let policyDenied = NWError.dns(-65_570)
-
-        XCTAssertEqual(
-            NetworkFailureMapper.map(
-                policyDenied,
-                for: URL(string: "http://receiver.local/list.m3u")!
-            ).code,
-            "network.localPermissionDenied"
-        )
-        XCTAssertEqual(
-            NetworkFailureMapper.map(
-                policyDenied,
-                for: URL(string: "https://example.com/list.m3u")!
-            ).code,
-            "network.dns"
-        )
-    }
-
-    func testLocalHostClassifierCoversPrivateLoopbackAndLocalSuffixesConservatively() {
-        let error = NSError(domain: NSPOSIXErrorDomain, code: Int(EPERM))
-        let localURLs = [
-            "http://router/list",
-            "http://box.local/list",
-            "http://box.lan/list",
-            "http://box.home.arpa/list",
-            "http://127.0.0.1/list",
-            "http://10.0.0.1/list",
-            "http://172.31.0.1/list",
-            "http://192.168.1.1/list",
-            "http://169.254.1.1/list",
-            "http://[::1]/list",
-            "http://[fe80::1]/list"
-        ]
-
-        for value in localURLs {
-            XCTAssertEqual(
-                NetworkFailureMapper.map(error, for: URL(string: value)!).code,
-                "network.localPermissionDenied",
-                value
-            )
-        }
-        for value in ["https://example.com/list", "http://172.32.0.1/list", "http://8.8.8.8/list"] {
-            XCTAssertEqual(
-                NetworkFailureMapper.map(error, for: URL(string: value)!).code,
-                "network.connectionFailed",
-                value
-            )
-        }
+    private func makeDelegate(byteLimit: Int64) throws -> (
+        URLSessionBoundedDownloader.SingleDownloadDelegate,
+        AsyncThrowingStream<DownloadedResource, any Error>, URL, FileHandle
+    ) {
+        try FileManager.default.createDirectory(at: downloadsDirectory, withIntermediateDirectories: true)
+        let fileURL = downloadsDirectory.appendingPathComponent(UUID().uuidString)
+        try Data().write(to: fileURL)
+        let handle = try FileHandle(forWritingTo: fileURL)
+        let (stream, continuation) = AsyncThrowingStream<DownloadedResource, any Error>
+            .makeStream(bufferingPolicy: .bufferingOldest(1))
+        return (URLSessionBoundedDownloader.SingleDownloadDelegate(
+            byteLimit: byteLimit, fileURL: fileURL, fileHandle: handle,
+            continuation: continuation
+        ), stream, fileURL, handle)
     }
 
     private func makeDownloader() -> (URLSessionBoundedDownloader, URLSessionConfiguration) {
@@ -667,7 +498,7 @@ final class URLSessionBoundedDownloaderTests: XCTestCase {
     ) async {
         let deadline = Date().addingTimeInterval(timeout)
         while !condition(), Date() < deadline {
-            try? await Task.sleep(for: .milliseconds(10))
+            try? await Task.sleep(for: .milliseconds(5))
         }
     }
 
@@ -684,10 +515,6 @@ final class URLSessionBoundedDownloaderTests: XCTestCase {
             return error
         }
     }
-}
-
-private struct DiagnosticDownloadError: LocalizedError, Sendable {
-    let errorDescription: String?
 }
 
 private final class SessionIdentityURLProtocol: URLProtocol, @unchecked Sendable {

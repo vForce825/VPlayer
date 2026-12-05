@@ -1,0 +1,30 @@
+{
+  "schemaVersion": 1,
+  "playlistURL": "https://example.invalid/playlist.m3u",
+  "playlistFile": null,
+  "epgURL": null,
+  "usePlaylistHeaderEPG": true,
+  "failOnCategoryUnavailable": false,
+  "timeouts": {
+    "playlistDownloadSeconds": 20,
+    "epgDownloadSeconds": 30,
+    "streamStartupSeconds": 25,
+    "steadyPlaybackSeconds": 5,
+    "channelSwitchSeconds": 25,
+    "errorFailureSeconds": 20
+  },
+  "sampling": {
+    "maxProbeCandidatesPerCategory": 3,
+    "maxLogoSamplesPerFormat": 2,
+    "enableInterlacedYADIFCheck": true,
+    "enable4KHEVCCheck": true,
+    "enableHLSCheck": true,
+    "enableErrorAndProtocolCheck": true
+  },
+  "channelOverrides": {
+    "interlacedIndex": null,
+    "uhd4kIndex": null,
+    "hlsIndex": null,
+    "unreachableIndex": null
+  }
+}

@@ -4,8 +4,6 @@
 
 import Dispatch
 import AVFoundation
-import CommonCrypto
-import Darwin
 import Foundation
 import ObjectiveC
 import Security
@@ -124,9 +122,9 @@ final class AudioSessionLifecycleTests: XCTestCase {
         let deactivate = try XCTUnwrap(coordinator.advance(owner: owner))
         XCTAssertNotEqual(deactivate, monitor)
         XCTAssertEqual(harness.owner.invoke(deactivate, receiver: harness.receiver), .started)
-        for _ in 0..<500 {
-            if case .deactivationSettled = graphOwnedDeactivation(registry) { break }
-            try await Task.sleep(for: .milliseconds(2))
+        _ = await waitForControlCondition(registry: harness.registry) {
+            if case .deactivationSettled = graphOwnedDeactivation(registry) { return true }
+            return false
         }
         guard case .deactivationSettled = graphOwnedDeactivation(registry) else {
             return XCTFail("Original physical deactivation must settle")
@@ -172,9 +170,9 @@ final class AudioSessionLifecycleTests: XCTestCase {
             completion.markCompleted()
             stopReturned.fulfill()
         }
-        for _ in 0..<500 {
-            if completion.isCompleted || audioSessionCleanupWaitIsParked(registry) { break }
-            try await Task.sleep(for: .milliseconds(2))
+        _ = await waitForControlCondition(registry: registry) {
+            if completion.isCompleted || audioSessionCleanupWaitIsParked(registry) { return true }
+            return false
         }
         XCTAssertFalse(completion.isCompleted, "Stop must not return while its original callback is alive")
         XCTAssertTrue(audioSessionCleanupWaitIsParked(registry),
@@ -200,120 +198,6 @@ final class AudioSessionLifecycleTests: XCTestCase {
         XCTAssertNil(registry.phase(of: monitor))
     }
 
-    func testControlCommandBackingFitsTVOSXzoneSixteenKiBBin() {
-        // tvOS xzone 的下一档是 24 KiB；必须包含原生 Array 的 32 字节头。
-        let requested = 32 + ControlTaskRegistry.commandBackingCapacity * MemoryLayout<OwnedPostIngressControlCommand?>.stride
-        XCTAssertLessThanOrEqual(requested, 16 * 1_024,
-            "控制命令 backing 跨过 16 KiB 后，tvOS 取整会使启动预算超限：\(requested)B")
-    }
-
-    func testFrozenPayloadUsesSmallerRealCommandBackingWithoutBorrowingErrorReserve() throws {
-        let registry = ControlTaskRegistry()
-        var observation: Result<(UInt, UInt, Int), Error>?
-        registry.executor.sync {
-            observation = Result {
-                let authority = try XCTUnwrap(Mirror(reflecting: registry).children.first { $0.label == "authority" }?.value)
-                let commands = try XCTUnwrap(Mirror(reflecting: authority).children.first { $0.label == "commands" }?.value
-                    as? [OwnedPostIngressControlCommand?])
-                XCTAssertEqual(commands.count, 32)
-                XCTAssertEqual(MemoryLayout.size(ofValue: commands), MemoryLayout<UInt>.size)
-                // 当前原生 Array 单字 storage 引用；直接读原对象基址，不由 element 地址减 header 猜测。
-                return withUnsafeBytes(of: commands) { representation in
-                    let base = representation.load(as: UInt.self)
-                    let bytes = malloc_size(UnsafeRawPointer(bitPattern: base))
-                    return commands.withUnsafeBufferPointer { buffer in
-                        let elements = UInt(bitPattern: buffer.baseAddress)
-                        XCTAssertGreaterThan(elements, base)
-                        XCTAssertLessThanOrEqual(elements + UInt(buffer.count * MemoryLayout<OwnedPostIngressControlCommand?>.stride),
-                            base + UInt(bytes), "原 element 区间必须落在同一实测 malloc allocation 内")
-                        return (base, elements, bytes)
-                    }
-                }
-            }
-        }
-        let (base, elements, bytes) = try XCTUnwrap(observation).get()
-        let allocation = ControlTaskRegistry.ownedControlAllocationReservation
-        XCTAssertEqual(bytes, allocation.commandBacking)
-        XCTAssertLessThan(bytes, 19_968, "必须在已完成 payload 基线上再次真实下降 allocator 档位")
-        XCTAssertEqual(allocation.fixedErrorReservation, 5_440)
-        XCTAssertEqual(ControlTaskRegistry.commandBackingCapacity, 32)
-        let text = """
-        commandStride=\(MemoryLayout<OwnedPostIngressControlCommand?>.stride)
-        commandOriginalAllocationBase=\(base)
-        commandOriginalElementBase=\(elements)
-        commandActualBacking=\(bytes)
-        payloadStride=\(MemoryLayout<OwnedControlCommandPayload>.stride)
-        resourceStride=\(MemoryLayout<FrozenCommandOwnedResource>.stride)
-        audioStride=\(MemoryLayout<(FrozenCommandAudioPhase, FrozenCommandAudioPolicy, OwnedAudioSessionActivationResult?)>.stride)
-        audioPolicyStride=\(MemoryLayout<FrozenCommandAudioPolicy>.stride)
-        activationPurposeStride=\(MemoryLayout<FrozenCommandActivationPurpose>.stride)
-        deactivationStride=\(MemoryLayout<(FrozenCommandDeactivation, AudioSessionDeactivationResult?)>.stride)
-        callStride=\(MemoryLayout<FrozenCommandAudioCall>.stride)
-        dispositionStride=\(MemoryLayout<FrozenCommandDeactivationDisposition>.stride)
-        inactiveProofStride=\(MemoryLayout<FrozenCommandInactiveProof>.stride)
-        interruptionProofStride=\(MemoryLayout<FrozenCommandInterruptionProof>.stride)
-        acquisitionProofStride=\(MemoryLayout<FrozenCommandAcquisitionProof>.stride)
-        backendLeaseStride=\(MemoryLayout<FrozenCommandBackendLease>.stride)
-        ownedExistingAllocationTotal=\(allocation.total)
-        fixedErrorReservation=\(allocation.fixedErrorReservation)
-        """
-        let attachment = XCTAttachment(string: text)
-        attachment.lifetime = .keepAlways
-        add(attachment)
-        print(text)
-    }
-
-    func testControlAllocationReservationAccountsForBackingsCapturesAndFixedScratch() {
-        let allocation = ControlTaskRegistry.controlAllocationReservation
-        XCTAssertEqual(allocation.commandBacking, malloc_good_size(32 + 32 * MemoryLayout<OwnedPostIngressControlCommand?>.stride))
-        XCTAssertEqual(allocation.groupBacking, malloc_good_size(32 + ControlTaskRegistry.groupValueBytes))
-        XCTAssertEqual(allocation.fixedScratch, malloc_good_size(1024) + malloc_good_size(256))
-        XCTAssertEqual(allocation.inFlightDeliveries, 2 * (malloc_good_size(class_getInstanceSize(AudioSessionCallDelivery.self)) + 32 + 48 + 512))
-        XCTAssertEqual(allocation.externalSyncReservation, 34 * (32 + 48))
-        XCTAssertEqual(allocation.weakSideTables, 5 * 32)
-        XCTAssertGreaterThan(allocation.fixedObjects, 0)
-        XCTAssertGreaterThan(allocation.transientArrays, 0)
-        XCTAssertGreaterThan(allocation.fixedErrorReservation, 0)
-        XCTAssertLessThanOrEqual(allocation.total, 65_536)
-        let attachment = XCTAttachment(string: "\(allocation)")
-        attachment.lifetime = .keepAlways
-        add(attachment)
-    }
-
-    @MainActor
-    func testRealOwnerAndIndexedControlMutationsKeepTheOriginalNativeBackings() async throws {
-        let harness = try AudioSessionLifecycleTestHarness(categoryResults: [.failure, .success])
-        // 仅短借用底层地址作相等观察；返回只含整数，完整Mirror/Array临时先销毁再执行生产mutation。
-        func backingIdentities() throws -> [UInt] {
-            var result: Result<[UInt], Error>?
-            harness.registry.executor.sync {
-                result = Result {
-                    let authority = try XCTUnwrap(Mirror(reflecting: harness.registry).children.first { $0.label == "authority" }?.value)
-                    func identity(_ name: String, _ object: Any) throws -> UInt {
-                        let array = try XCTUnwrap(Mirror(reflecting: object).children.first { $0.label == name }?.value
-                            as? any NativeArrayAllocationObservation)
-                        return array.observedStorageIdentity
-                    }
-                    return try [identity("commands", authority), identity("groups", authority), identity("issued", harness.allocator)]
-                }
-            }
-            return try XCTUnwrap(result).get()
-        }
-        let original = try backingIdentities()
-        let handoff = try await harness.acquire()
-        XCTAssertEqual(try backingIdentities(), original)
-        let sampler = try XCTUnwrap(handoff.sampler)
-        XCTAssertEqual(harness.owner.sample(sampler, receiver: harness.receiver), .started)
-        for _ in 0..<500 {
-            if harness.receiver.history.contains(where: { $0.0.record == sampler }) { break }
-            try await Task.sleep(for: .milliseconds(2))
-        }
-        XCTAssertTrue(harness.receiver.history.contains(where: { $0.0.record == sampler }))
-        XCTAssertEqual(try backingIdentities(), original)
-        _ = harness.registry.occupancy
-        try await harness.release(handoff)
-        XCTAssertEqual(try backingIdentities(), original, "真实acquire/configure/sample/cleanup后不保留第二个COW backing")
-    }
     @MainActor
     func testRealOwnerPreservesFixedFailureDomainAndClampedCodeWithoutRetainingRawDomain() async throws {
         let cases: [(String, Int, AudioSessionFixedFailure)] = [
@@ -397,9 +281,9 @@ final class AudioSessionLifecycleTests: XCTestCase {
                     expectedAfterReturn = stage == .multichannel ? [.category(.longFormAudio), .multichannel] :
                         [.category(.longFormAudio), .category(.default), .multichannel]
                 } else { expectedAfterReturn = expectedEvents }
-                for _ in 0..<500 {
-                    if harness.receiver.deliveryCount == expectedAfterReturn.count { break }
-                    try await Task.sleep(for: .milliseconds(2))
+                _ = await waitForControlCondition(registry: harness.registry) {
+                    if harness.receiver.deliveryCount == expectedAfterReturn.count { return true }
+                    return false
                 }
                 let history = harness.receiver.history
                 XCTAssertEqual(history.count, expectedAfterReturn.count)
@@ -424,9 +308,9 @@ final class AudioSessionLifecycleTests: XCTestCase {
                         contextNonce: originalContext.contextNonce))
                     XCTAssertFalse(history.contains(where: { $0.0.record == activation }))
                     XCTAssertEqual(harness.owner.invoke(activation, receiver: harness.receiver), .started)
-                    for _ in 0..<500 {
-                        if harness.registry.outputAcquisitionCommitSnapshot() != nil { break }
-                        try await Task.sleep(for: .milliseconds(2))
+                    _ = await waitForControlCondition(registry: harness.registry) {
+                        if harness.registry.outputAcquisitionCommitSnapshot() != nil { return true }
+                        return false
                     }
                     XCTAssertNotNil(harness.registry.outputAcquisitionCommitSnapshot())
                     XCTAssertEqual(sdk.events, expectedAfterReturn + [.activate])
@@ -447,111 +331,6 @@ final class AudioSessionLifecycleTests: XCTestCase {
         XCTAssertEqual(harness.sdk.randomInvocationCount, 0)
         XCTAssertTrue(harness.sdk.events.isEmpty)
         XCTAssertNil(harness.registry.ownedResourceSnapshot())
-    }
-
-    func testRawProjectionAllocationClassesAreMeasuredOnTheSameTarget() {
-        func allocatedBytes(_ requested: Int) -> Int {
-            let storage = UnsafeMutableRawPointer.allocate(byteCount: requested,
-                alignment: MemoryLayout<SessionEndpointFingerprint>.alignment)
-            defer { storage.deallocate() }
-            return malloc_size(storage)
-        }
-        let attachment = XCTAttachment(string: """
-        raw1024Good=\(malloc_good_size(1024)) actual=\(allocatedBytes(1024))
-        raw256Good=\(malloc_good_size(256)) actual=\(allocatedBytes(256))
-        raw1280Good=\(malloc_good_size(1280)) actual=\(allocatedBytes(1280))
-        salt=\(MemoryLayout<AudioSessionEndpointSalt>.stride)
-        dataSource=\(MemoryLayout<AudioSessionDataSourceEvidence>.stride)
-        hashArguments=\(MemoryLayout<(NSString, UInt8, Int, UnsafeMutablePointer<CC_SHA256_CTX>, UnsafeMutableBufferPointer<UInt8>)>.stride)
-        shaUpdateArguments=\(MemoryLayout<(UnsafeMutablePointer<CC_SHA256_CTX>?, UnsafeRawPointer?, CC_LONG)>.stride)
-        shaFinalArguments=\(MemoryLayout<(UnsafeMutablePointer<UInt8>?, UnsafeMutablePointer<CC_SHA256_CTX>?)>.stride)
-        cfNumberArguments=\(MemoryLayout<(CFNumber, CFNumberType, UnsafeMutableRawPointer)>.stride)
-        selector=\(MemoryLayout<Selector>.stride)
-        byteIterator=\(MemoryLayout<UnsafeRawBufferPointer.Iterator>.stride)
-        closure=\(MemoryLayout<() -> Void>.stride)
-        """)
-        attachment.lifetime = .keepAlways
-        add(attachment)
-        XCTAssertGreaterThanOrEqual(malloc_good_size(1280), 1280)
-    }
-
-    @MainActor
-    func testActualControlObjectsAndNativeArrayCapacityAreMeasuredBeforeAllocationModel() async throws {
-        let harness = try AudioSessionLifecycleTestHarness(categoryResults: [.success])
-        let handoff = try await harness.acquire()
-        let registration = try XCTUnwrap(harness.owner.registration(for: handoff.committed.relayIdentity.acquisitionTicket))
-        let scheduler = PlaybackDeadlineScheduler(registry: harness.registry)
-        func objectField(_ name: String, of object: AnyObject) throws -> AnyObject {
-            let field = try XCTUnwrap(Mirror(reflecting: object).children.first { $0.label == name })
-            XCTAssertEqual(Mirror(reflecting: field.value).displayStyle, .class)
-            return field.value as AnyObject
-        }
-        let authority = try objectField("authority", of: harness.registry)
-        let lane = try objectField("lane", of: harness.owner)
-        let systemSDK = SystemPlaybackAudioSessionSDK(session: AVAudioSession.sharedInstance())
-        let clock = DispatchPlaybackMonotonicClock()
-        let timer = clock.makeDeadlineTimer(deliveryQueue: DispatchQueue(label: "org.vplayer.test.allocation-probe"))
-        timer.activate()
-        defer { timer.cancel() }
-        let objects: [(String, AnyObject)] = [
-            ("registry", harness.registry), ("authority", authority), ("executor", harness.registry.executor),
-            ("cell", harness.registry.executor.safetyIngress), ("allocator", harness.allocator),
-            ("owner", harness.owner), ("lane", lane), ("systemSDK", systemSDK),
-            ("scheduler", scheduler), ("clock", clock), ("timerWrapper", timer),
-            ("cellLock", try objectField("lock", of: harness.registry.executor.safetyIngress)),
-            ("schedulerLock", try objectField("lock", of: scheduler)),
-            ("allocatorLock", try objectField("lock", of: harness.allocator)),
-            ("registration", registration),
-            ("routeWrapper", SystemAudioSessionRouteSnapshot(route: ObjectiveCRouteDouble(outputs: NSArray()))),
-            ("executorQueue", try objectField("queue", of: harness.registry.executor)),
-            ("executorSource", try objectField("source", of: harness.registry.executor)),
-            ("executorKey", try objectField("key", of: harness.registry.executor)),
-            ("laneQueue", try objectField("queue", of: lane)),
-            ("timerSource", try objectField("source", of: timer))
-        ]
-        var rows: [String] = []
-        for (name, object) in objects {
-            let instance = class_getInstanceSize(type(of: object))
-            // 只传真实对象base；从不对Array元素地址malloc_size或猜减header。
-            let allocation = malloc_size(Unmanaged.passUnretained(object).toOpaque())
-            XCTAssertGreaterThanOrEqual(allocation, instance, name)
-            rows.append("\(name): instance=\(instance) allocation=\(allocation)")
-        }
-        let commands = try XCTUnwrap(Mirror(reflecting: authority).children.first { $0.label == "commands" }?.value
-            as? [OwnedPostIngressControlCommand?])
-        rows.append("commands: count=\(commands.count) capacity=\(commands.capacity) stride=\(MemoryLayout<OwnedPostIngressControlCommand?>.stride)")
-        let groups = try XCTUnwrap(Mirror(reflecting: authority).children.first { $0.label == "groups" }?.value
-            as? any NativeArrayAllocationObservation)
-        rows.append("groups: count=\(groups.observedCount) capacity=\(groups.observedCapacity) stride=\(groups.observedElementStride)")
-        let counters = try XCTUnwrap(Mirror(reflecting: harness.allocator).children.first { $0.label == "issued" }?.value as? [UInt64])
-        rows.append("counters: count=\(counters.count) capacity=\(counters.capacity) stride=\(MemoryLayout<UInt64>.stride)")
-        let occupancyScratch = (16..<32).filter { _ in true }
-        rows.append("occupancyScratch: count=\(occupancyScratch.count) capacity=\(occupancyScratch.capacity)")
-        let stages = ReservedCleanupStage.allCases
-        let namespaces = PlaybackIdentityNamespace.allCases
-        rows.append("stages: capacity=\(stages.capacity) stride=\(MemoryLayout<ReservedCleanupStage>.stride)")
-        rows.append("namespaces: capacity=\(namespaces.capacity) stride=\(MemoryLayout<PlaybackIdentityNamespace>.stride)")
-        for requested in [32, 40, 48, 64, 192, 208, 224, 240, 5920, 27680] {
-            let storage = UnsafeMutableRawPointer.allocate(byteCount: requested, alignment: 8)
-            rows.append("allocationClass \(requested): good=\(malloc_good_size(requested)) actual=\(malloc_size(storage))")
-            storage.deallocate()
-        }
-        // 与同tvOS runtime的weak side-table相同公开typed-malloc入口，不读取私有弱表地址。
-        let weakAllocation = try XCTUnwrap(malloc_type_malloc(32, 0xff87031d))
-        rows.append("weakTypedMalloc32: actual=\(malloc_size(weakAllocation))")
-        XCTAssertEqual(malloc_size(weakAllocation), 32)
-        free(weakAllocation)
-        let errors: [any Error] = [ControlTaskRegistry.Failure.capacity,
-            PlaybackIdentityAllocationError.identitySpaceExhausted, PlaybackSafetyFailure.invalidEvidence]
-        for error in errors {
-            let wrapped = error as NSError
-            rows.append("fixedError: instance=\(class_getInstanceSize(type(of: wrapped))) allocation=\(malloc_size(Unmanaged.passUnretained(wrapped).toOpaque()))")
-            XCTAssertLessThanOrEqual(malloc_size(Unmanaged.passUnretained(wrapped).toOpaque()), 80)
-        }
-        let attachment = XCTAttachment(string: rows.joined(separator: "\n"))
-        attachment.lifetime = .keepAlways
-        add(attachment)
-        try await harness.release(handoff)
     }
 
     func testFingerprintOrderingMatchesIndependentByteLexicographicOracleAtEveryPosition() {
@@ -590,9 +369,9 @@ final class AudioSessionLifecycleTests: XCTestCase {
         let first = try XCTUnwrap(handoff.sampler)
         let receiver = AudioSessionCompletionObservation(registry: harness.registry, reenterOwner: harness.owner)
         XCTAssertEqual(harness.owner.sample(first, receiver: receiver), .started)
-        for _ in 0..<500 {
-            if receiver.deliveryCount == 2 { break }
-            try await Task.sleep(for: .milliseconds(2))
+        _ = await waitForControlCondition(registry: harness.registry) {
+            if receiver.deliveryCount == 2 { return true }
+            return false
         }
         XCTAssertEqual(receiver.deliveryCount, 2)
         XCTAssertEqual(receiver.reentryResult, .started)
@@ -630,9 +409,9 @@ final class AudioSessionLifecycleTests: XCTestCase {
         receiver = nil
         XCTAssertNotNil(reference, "原request必须保留其唯一接收者直到已返回completion交付")
         sdk.releaseBlockedCall()
-        for _ in 0..<500 {
-            if reference == nil { break }
-            try await Task.sleep(for: .milliseconds(2))
+        _ = await waitForControlCondition(registry: harness.registry) {
+            if reference == nil { return true }
+            return false
         }
         XCTAssertNil(reference)
         XCTAssertEqual(harness.registry.phase(of: source), .terminal(.canceled))
@@ -649,9 +428,9 @@ final class AudioSessionLifecycleTests: XCTestCase {
         let source = try XCTUnwrap(handoff.sampler)
         let receiver = AudioSessionCompletionObservation(registry: harness.registry)
         XCTAssertEqual(harness.owner.sample(source, receiver: receiver), .started)
-        for _ in 0..<500 {
-            if receiver.last != nil { break }
-            try await Task.sleep(for: .milliseconds(2))
+        _ = await waitForControlCondition(registry: harness.registry) {
+            if receiver.last != nil { return true }
+            return false
         }
         let delivered = try XCTUnwrap(receiver.last, "准确route completion不能被Bool入口吞掉")
         XCTAssertEqual(delivered.0.record, source)
@@ -765,7 +544,7 @@ final class AudioSessionLifecycleTests: XCTestCase {
             AudioSessionBlockingCallLane.project(GraphRouteSnapshot([endpoints[0], endpoints[0]]), salt: salt), "不能把多成员当集合去重")
         XCTAssertEqual(AudioSessionBlockingCallLane.project(GraphRouteSnapshot(endpoints + [endpoints[0]]), salt: salt), .invalid)
         XCTAssertEqual(String(describing: salt), "<redacted>")
-        XCTAssertTrue(Mirror(reflecting: salt).children.isEmpty)
+        XCTAssertTrue(salt.customMirror.children.isEmpty)
     }
 
     @MainActor
@@ -791,9 +570,7 @@ final class AudioSessionLifecycleTests: XCTestCase {
         XCTAssertFalse(immediate.output.routeObservationGateOpen)
         XCTAssertFalse(harness.sdk.events.contains(.route))
         XCTAssertEqual(harness.receiver.deliveryCount, deliveries, "未调用SDK不得伪造completion")
-        let authority = try XCTUnwrap(Mirror(reflecting: harness.registry).children.first { $0.label == "authority" }?.value)
-        let permit = try XCTUnwrap(Mirror(reflecting: authority).children.first { $0.label == "audioSessionPermit" }?.value)
-        XCTAssertTrue(Mirror(reflecting: permit).children.isEmpty, "checked失败不能留下在途permit")
+        XCTAssertFalse(harness.registry.debugHasAudioSessionPermitInFlight, "checked失败不能留下在途permit")
         XCTAssertEqual(harness.registry.phase(of: sampler), .terminal(.canceled))
         let cleanup = try XCTUnwrap(harness.registry.outputResourceContextSnapshot())
         XCTAssertEqual(cleanup.reservation, reservation.ticket)
@@ -839,9 +616,9 @@ final class AudioSessionLifecycleTests: XCTestCase {
         let context = try XCTUnwrap(harness.registry.outputResourceContextSnapshot())
         let activation = try XCTUnwrap(prepareGraphResetActivationAfterUserResume(harness.registry, contextNonce: context.contextNonce))
         XCTAssertEqual(harness.owner.invoke(activation, receiver: harness.receiver), .started)
-        for _ in 0..<500 {
-            if harness.receiver.last?.0.record == activation { break }
-            try await Task.sleep(for: .milliseconds(2))
+        _ = await waitForControlCondition(registry: harness.registry) {
+            if harness.receiver.last?.0.record == activation { return true }
+            return false
         }
         let activationReturned = try XCTUnwrap(harness.receiver.last)
         XCTAssertEqual(activationReturned.0.record, activation)
@@ -876,9 +653,9 @@ final class AudioSessionLifecycleTests: XCTestCase {
         XCTAssertEqual(heartbeat, 42)
         XCTAssertEqual(harness.sdk.maximumConcurrentCalls, 1)
         sdk.releaseBlockedCall()
-        for _ in 0..<500 {
-            if harness.registry.phase(of: originalSampler) == .terminal(.canceled) { break }
-            try await Task.sleep(for: .milliseconds(2))
+        _ = await waitForControlCondition(registry: harness.registry) {
+            if harness.registry.phase(of: originalSampler) == .terminal(.canceled) { return true }
+            return false
         }
         XCTAssertEqual(harness.registry.phase(of: originalSampler), .terminal(.canceled))
         XCTAssertEqual(harness.sdk.events.filter { $0 == .activate }.count, 1)
@@ -900,9 +677,9 @@ final class AudioSessionLifecycleTests: XCTestCase {
             let context = try XCTUnwrap(harness.registry.outputResourceContextSnapshot())
             let first = try XCTUnwrap(prepareGraphResetActivationAfterUserResume(harness.registry, contextNonce: context.contextNonce))
             XCTAssertEqual(harness.owner.invoke(first, receiver: harness.receiver), .started)
-            for _ in 0..<500 {
-                if harness.receiver.last?.0.record == first { break }
-                try await Task.sleep(for: .milliseconds(2))
+            _ = await waitForControlCondition(registry: harness.registry) {
+                if harness.receiver.last?.0.record == first { return true }
+                return false
             }
             let firstCompletion = try XCTUnwrap(harness.receiver.last)
             XCTAssertEqual(firstCompletion.0.record, first)
@@ -928,9 +705,9 @@ final class AudioSessionLifecycleTests: XCTestCase {
             receiver.arm(activation: activation, instant: instant)
             if lateReturn { sdk.armBlocking(.activate) }
             sdk.releaseBlockedCall()
-            for _ in 0..<500 {
-                if receiver.reentryResult != nil { break }
-                try await Task.sleep(for: .milliseconds(2))
+            _ = await waitForControlCondition(registry: harness.registry) {
+                if receiver.reentryResult != nil { return true }
+                return false
             }
             XCTAssertEqual(receiver.sourcePermit?.record, sampler)
             XCTAssertEqual(receiver.sourcePermit?.operation, .currentRoute)
@@ -949,9 +726,9 @@ final class AudioSessionLifecycleTests: XCTestCase {
                     XCTAssertEqual(harness.registry.phase(of: activation), .cancelRequested)
                     sdk.releaseBlockedCall()
                 }
-                for _ in 0..<500 {
-                    if receiver.activationPermit != nil { break }
-                    try await Task.sleep(for: .milliseconds(2))
+                _ = await waitForControlCondition(registry: harness.registry) {
+                    if receiver.activationPermit != nil { return true }
+                    return false
                 }
                 XCTAssertEqual(receiver.activationPermit?.record, activation)
                 XCTAssertEqual(receiver.activationPermit?.operation, .activate)
@@ -969,9 +746,9 @@ final class AudioSessionLifecycleTests: XCTestCase {
                     XCTAssertTrue(registration.stop(stop))
                     let deactivate = try XCTUnwrap(coordinator.advance(owner: cleanupOwner))
                     XCTAssertEqual(harness.owner.invoke(deactivate, receiver: harness.receiver), .started)
-                    for _ in 0..<500 {
-                        if case .deactivationSettled = graphOwnedDeactivation(harness.registry) { break }
-                        try await Task.sleep(for: .milliseconds(2))
+                    _ = await waitForControlCondition(registry: harness.registry) {
+                        if case .deactivationSettled = graphOwnedDeactivation(harness.registry) { return true }
+                        return false
                     }
                     guard case .deactivationSettled = graphOwnedDeactivation(harness.registry) else {
                         return XCTFail("迟到原success的清理必须实际完成")
@@ -1139,9 +916,9 @@ final class AudioSessionLifecycleTests: XCTestCase {
         let handoff = try await harness.acquire()
         let sampler = try XCTUnwrap(handoff.sampler)
         XCTAssertEqual(harness.owner.sample(sampler, receiver: harness.receiver), .started)
-        for _ in 0..<500 {
-            if harness.sdk.events.contains(.route), harness.registry.phase(of: sampler) != .running { break }
-            try await Task.sleep(for: .milliseconds(2))
+        _ = await waitForControlCondition(registry: harness.registry) {
+            if harness.sdk.events.contains(.route), harness.registry.phase(of: sampler) != .running { return true }
+            return false
         }
         XCTAssertEqual(harness.sdk.events.filter { $0 == .route }.count, 1)
         XCTAssertEqual(harness.registry.phase(of: sampler), .terminal(.completed))
@@ -1188,18 +965,18 @@ final class AudioSessionLifecycleTests: XCTestCase {
         XCTAssertFalse(try harness.owner.startAcquisition(acquisition, receiver: harness.receiver))
         XCTAssertEqual(harness.sdk.events.filter { $0 == .activate }.count, 1)
         harness.sdk.releaseBlockedCall()
-        for _ in 0..<500 {
-            if case .lease(_, _, _, .requiresDeactivate) = harness.registry.ownedResourceSnapshot()?.payload { break }
-            try await Task.sleep(for: .milliseconds(2))
+        _ = await waitForControlCondition(registry: harness.registry) {
+            if case .lease(_, _, _, .requiresDeactivate) = harness.registry.ownedResourceSnapshot()?.payload { return true }
+            return false
         }
         guard case .lease(_, _, _, .requiresDeactivate(.returnedSuccess(let original))) = harness.registry.ownedResourceSnapshot()?.payload
         else { return XCTFail("迟到success必须保留原调用的deactivate责任") }
         XCTAssertEqual(original.phaseIdentity.leaseID, registration.identity.leaseID)
         let deactivation = try XCTUnwrap(coordinator.advance(owner: owner))
         XCTAssertEqual(harness.owner.invoke(deactivation, receiver: harness.receiver), .started)
-        for _ in 0..<500 {
-            if case .lease(_, _, _, .deactivationSettled) = harness.registry.ownedResourceSnapshot()?.payload { break }
-            try await Task.sleep(for: .milliseconds(2))
+        _ = await waitForControlCondition(registry: harness.registry) {
+            if case .lease(_, _, _, .deactivationSettled) = harness.registry.ownedResourceSnapshot()?.payload { return true }
+            return false
         }
         XCTAssertEqual(harness.sdk.events.filter { $0 == .deactivate }.count, 1)
         XCTAssertEqual(harness.sdk.maximumConcurrentCalls, 1)
@@ -1246,10 +1023,10 @@ final class AudioSessionLifecycleTests: XCTestCase {
         let harness = try AudioSessionLifecycleTestHarness(categoryResults: [.success], activationFailures: 1)
         let acquisition = try harness.prepareAcquisition()
         XCTAssertTrue(try harness.owner.startAcquisition(acquisition, receiver: harness.receiver))
-        for _ in 0..<500 {
+        _ = await waitForControlCondition(registry: harness.registry) {
             if harness.registry.outputAcquisitionCommitSnapshot() != nil ||
-                harness.registry.outputResourceContextSnapshot()?.disposition == .releaseAfterTeardown { break }
-            try await Task.sleep(for: .milliseconds(2))
+                harness.registry.outputResourceContextSnapshot()?.disposition == .releaseAfterTeardown { return true }
+            return false
         }
         XCTAssertEqual(harness.sdk.events.filter { $0 == .activate }.count, 1)
         XCTAssertNil(harness.registry.outputAcquisitionCommitSnapshot())
@@ -1288,9 +1065,9 @@ final class AudioSessionLifecycleTests: XCTestCase {
         let lease = try XCTUnwrap(harness.registry.audioSessionLease(session: context.sessionIdentity))
         XCTAssertTrue(harness.owner.requestResume(for: lease),
             "Explicit user action must be able to leave the reset gate without deadlocking")
-        for _ in 0..<500 {
-            if harness.registry.outputResourceContextSnapshot()?.sessionReceipts?.active != nil { break }
-            try await Task.sleep(for: .milliseconds(2))
+        _ = await waitForControlCondition(registry: harness.registry) {
+            if harness.registry.outputResourceContextSnapshot()?.sessionReceipts?.active != nil { return true }
+            return false
         }
         XCTAssertNotNil(harness.registry.outputResourceContextSnapshot()?.sessionReceipts?.active)
         XCTAssertEqual(harness.sdk.events.filter { $0 == .activate }.count, 2)
@@ -1304,9 +1081,9 @@ final class AudioSessionLifecycleTests: XCTestCase {
         harness.sdk.nativeActivationResult = false
         let acquisition = try harness.prepareAcquisition()
         XCTAssertTrue(try harness.owner.startAcquisition(acquisition, receiver: harness.receiver))
-        for _ in 0..<500 {
-            if harness.receiver.history.contains(where: { $0.0.operation == .activate }) { break }
-            try await Task.sleep(for: .milliseconds(2))
+        _ = await waitForControlCondition(registry: harness.registry) {
+            if harness.receiver.history.contains(where: { $0.0.operation == .activate }) { return true }
+            return false
         }
         XCTAssertEqual(harness.sdk.events.filter { $0 == .activate }.count, 1)
         XCTAssertNil(harness.registry.outputAcquisitionCommitSnapshot(),
@@ -1329,9 +1106,9 @@ final class AudioSessionLifecycleTests: XCTestCase {
         XCTAssertTrue(registration.stop(stop))
         let deactivation = try XCTUnwrap(coordinator.advance(owner: cleanup))
         XCTAssertEqual(harness.owner.invoke(deactivation, receiver: harness.receiver), .started)
-        for _ in 0..<500 {
-            if case .deactivationSettled = graphOwnedDeactivation(harness.registry) { break }
-            try await Task.sleep(for: .milliseconds(2))
+        _ = await waitForControlCondition(registry: harness.registry) {
+            if case .deactivationSettled = graphOwnedDeactivation(harness.registry) { return true }
+            return false
         }
         guard case .deactivationSettled(_, .failed) = graphOwnedDeactivation(harness.registry) else {
             return XCTFail("Native deactivation false must not fabricate a successful physical result")
@@ -1339,130 +1116,6 @@ final class AudioSessionLifecycleTests: XCTestCase {
         XCTAssertEqual(harness.sdk.events.filter { $0 == .deactivate }.count, 1)
         XCTAssertEqual(harness.sdk.maximumConcurrentCalls, 1)
     }
-
-    func testActualLaneABIIncludesOriginalRequestAndRegisteredResourceLifetime() {
-        let base = ControlTaskRegistry.fixedValueStorageBytes + PlaybackDeadlineScheduler.fixedValueStorageBytes +
-            ControlTaskRegistry.boundedResourceTransitionPreparationValueBytes +
-            PlaybackDeadlineScheduler.boundedDeliveryPreparationValueBytes +
-            ControlTaskRegistry.groupTicketProjectionPreparationValueBytes + MemoryLayout<OutputResourceOwnershipSnapshot>.stride
-        // handle:identity/salt/weakRegistry；owner:Registry/lane；lane:queue/SDK；systemSDK:session。
-        // Authority绑定已在fixedValueStorageBytes内；单次system route的route/NSArray引用属于瞬时投影，不重复当常驻。
-        let runtime = MemoryLayout<PlaybackAudioSessionRegistrationIdentity>.stride + MemoryLayout<AudioSessionEndpointSalt>.stride +
-            5 * MemoryLayout<UnsafeRawPointer>.stride + MemoryLayout<any PlaybackAudioSessionSDK>.stride
-        let runtimeTypes: [AnyClass] = [PlaybackAudioSessionRegistration.self, PlaybackAudioSessionOwner.self,
-            AudioSessionBlockingCallLane.self, SystemPlaybackAudioSessionSDK.self]
-        let value = XCTAttachment(string: """
-        actualOldPathPeakWithAuthority=\(base)
-        additionalRuntimeFields=\(runtime)
-        permitOptional=\(MemoryLayout<AudioSessionBlockingCallPermit?>.stride)
-        privatePermitOptional=\(ControlTaskRegistry.audioSessionInFlightPermitValueBytes)
-        registrationIdentity=\(MemoryLayout<PlaybackAudioSessionRegistrationIdentity>.stride)
-        fingerprintOptional=\(MemoryLayout<SessionEndpointFingerprint?>.stride)
-        incarnationOptional=\(MemoryLayout<OutputConfigurationIncarnation?>.stride)
-        request=\(MemoryLayout<AudioSessionBlockingCallRequest>.stride)
-        returned=\(MemoryLayout<AudioSessionBlockingCallReturned>.stride)
-        action=\(MemoryLayout<AudioSessionBlockingCallAction>.stride)
-        result=\(MemoryLayout<AudioSessionBlockingCallResult>.stride)
-        application=\(MemoryLayout<AudioSessionBlockingCallApplication>.stride)
-        completion=\(MemoryLayout<AudioSessionBlockingCallCompletion>.stride)
-        privateRequest=\(MemoryLayout<OutputControlRequest>.stride)
-        privateApplication=\(MemoryLayout<OutputControlApplication>.stride)
-        snapshot=\(MemoryLayout<PlaybackSafetySnapshot>.stride)
-        output=\(MemoryLayout<PlaybackOutputSafetyState>.stride)
-        operations=\(ControlTaskRegistry.audioSessionLockedOperationsValueBytes)
-        hashContext=\(MemoryLayout<CC_SHA256_CTX>.stride)
-        endpoint=\(MemoryLayout<AudioSessionRouteEndpoint>.stride)
-        routeExistential=\(MemoryLayout<any AudioSessionRouteSnapshot>.stride)
-        fixedHashScratch=\(32 * MemoryLayout<SessionEndpointFingerprint>.stride + 256)
-        fullActivationOutcome=\(MemoryLayout<AudioSessionActivationTerminalOutcome?>.stride)
-        fullCall=\(MemoryLayout<AudioSessionCallIdentity>.stride)
-        phaseIdentity=\(MemoryLayout<AudioSessionPhaseIdentity>.stride)
-        phasePolicy=\(MemoryLayout<AudioSessionPhasePolicy>.stride)
-        compactOutcome=\(MemoryLayout<OwnedAudioSessionActivationResult?>.stride)
-        ownerInvocationTicket=\(MemoryLayout<ControlTaskTicket>.stride)
-        sdkLeafOperationAndRegistration=\(MemoryLayout<(AudioSessionBlockingCallOperation, PlaybackAudioSessionRegistration?)>.stride)
-        range=\(MemoryLayout<Range<Int>>.stride)
-        rangeIterator=\(MemoryLayout<Range<Int>.Iterator>.stride)
-        nsStringReference=\(MemoryLayout<NSString>.stride)
-        cfRange=\(MemoryLayout<CFRange>.stride)
-        receiver=\(MemoryLayout<any PlaybackAudioSessionCompletionReceiving>.stride)
-        family=\(MemoryLayout<AudioSessionCallFamily>.stride)
-        callStart=\(MemoryLayout<AudioSessionCallStart>.stride)
-        deliveryFields=\(MemoryLayout<(AudioSessionBlockingCallRequest, PlaybackAudioSessionOwner, any PlaybackAudioSessionCompletionReceiving)>.stride)
-        deliveryInstance=\(class_getInstanceSize(AudioSessionCallDelivery.self))
-        deliveryAllocation=\(malloc_good_size(class_getInstanceSize(AudioSessionCallDelivery.self)))
-        preparedDelivery=\(MemoryLayout<AudioSessionPreparedDelivery>.stride)
-        ownedRuntimeAllocation=\(runtimeTypes.reduce(0) { $0 + malloc_good_size(class_getInstanceSize($1)) })
-        reactivation=\(ControlTaskRegistry.boundedReactivationPreparationValueBytes)
-        user=\(ControlTaskRegistry.boundedUserControlPreparationValueBytes)
-        route=\(ControlTaskRegistry.boundedRouteSamplePreparationValueBytes)
-        budget=\(ControlTaskRegistry.boundedPlaybackBudgetPreparationValueBytes)
-        resetCommit=\(ControlTaskRegistry.boundedAudioSessionResetCommitPreparationValueBytes)
-        resourceContext=\(MemoryLayout<OutputResourceContext>.stride)
-        phase=\(MemoryLayout<RegisteredAudioSessionPhase>.stride)
-        routeClaim=\(MemoryLayout<OutputRouteSampleClaim>.stride)
-        routeEvidence=\(MemoryLayout<AudioSessionRouteSampleEvidence>.stride)
-        systemSnapshotAllocation=\(malloc_good_size(class_getInstanceSize(SystemAudioSessionRouteSnapshot.self)))
-        safetyBarrierApplication=\(MemoryLayout<PlaybackSafetyBarrierResult<AudioSessionBlockingCallApplication>>.stride)
-        privateBarrierApplication=\(MemoryLayout<PlaybackSafetyBarrierResult<OutputControlApplication>>.stride)
-        cfArguments=\(MemoryLayout<(CFString, CFRange, CFStringEncoding, UInt8, Bool, UnsafeMutablePointer<UInt8>?, CFIndex, UnsafeMutablePointer<CFIndex>)>.stride)
-        configuredAcquisition=\(MemoryLayout<OutputConfiguredAcquisition>.stride)
-        acquiredLease=\(MemoryLayout<OutputAcquiredLease>.stride)
-        acquisitionCommit=\(MemoryLayout<OutputAcquisitionCommitToken>.stride)
-        receipts=\(MemoryLayout<OutputSessionReceipts>.stride)
-        pendingObservation=\(MemoryLayout<PendingRouteObservation>.stride)
-        reactivationState=\(MemoryLayout<AudioSessionReactivationBudgetState>.stride)
-        reactivationBudget=\(MemoryLayout<AudioSessionReactivationBudgetTicket>.stride)
-        reactivationAttempt=\(MemoryLayout<AudioSessionReactivationAttemptTicket>.stride)
-        activationPurpose=\(MemoryLayout<AudioSessionActivationPurpose>.stride)
-        reactivationProof=\(MemoryLayout<AudioSessionReactivationProof>.stride)
-        parentDeadline=\(MemoryLayout<CurrentPlaybackOperationDeadlineTicket>.stride)
-        parentBudget=\(MemoryLayout<PlaybackProgressBudgetTicket>.stride)
-        configurationAttempt=\(MemoryLayout<AudioSessionConfigurationAttempt>.stride)
-        cleanupReservation=\(MemoryLayout<CleanupReservation>.stride)
-        preparedCommand=\(ControlTaskRegistry.boundedCommandPreparationValueBytes)
-        command=\(MemoryLayout<OwnedPostIngressControlCommand>.stride)
-        outputRouteResult=\(MemoryLayout<OutputRouteSampleResult>.stride)
-        routeReplacement=\(ControlTaskRegistry.boundedRouteSamplerReplacementPreparationValueBytes)
-        outputTransition=\(ControlTaskRegistry.boundedOutputTransitionPreparationValueBytes)
-        completionFollowUp=\(ControlTaskRegistry.audioSessionCompletionFollowUpValueBytes)
-        claimPreparation=\(ControlTaskRegistry.audioSessionClaimPreparationValueBytes)
-        rawScratchAllocation=\(malloc_good_size(1024) + malloc_good_size(256))
-        observationTicket=\(MemoryLayout<RouteObservationTicket>.stride)
-        routeAuthority=\(MemoryLayout<PlaybackRouteAuthorityIdentity>.stride)
-        routeBoundary=\(MemoryLayout<OutputRouteAvailabilityBoundary>.stride)
-        leaseResources=\(MemoryLayout<OwnedAudioSessionLeaseResources>.stride)
-        postRouteState=\(MemoryLayout<PostConfigurationRouteState>.stride)
-        resetState=\(MemoryLayout<ResetPreRouteRecoveryDeadlineState>.stride)
-        resetBinding=\(MemoryLayout<SystemRecoveryLeaseBinding>.stride)
-        inactiveReceipt=\(MemoryLayout<InactiveAudioSessionConfigurationReceipt>.stride)
-        cleanupBudget=\(MemoryLayout<CleanupBudgetTicket>.stride)
-        reservedSlot=\(MemoryLayout<ReservedCleanupSlot>.stride)
-        groupTicket=\(MemoryLayout<ControlTaskGroupTicket>.stride)
-        transitionOwner=\(MemoryLayout<OutputTransitionOwnerTicket>.stride)
-        backendResources=\(MemoryLayout<OwnedBackendResources>.stride)
-        lifecycle=\(MemoryLayout<OutputLifecycleEpoch>.stride)
-        suspendOptional=\(MemoryLayout<OutputSuspendTicket?>.stride)
-        suspend=\(MemoryLayout<OutputSuspendTicket>.stride)
-        intervalKey=\(MemoryLayout<PotentiallyAudibleOutputIntervalKey>.stride)
-        closeClaim=\(MemoryLayout<PotentiallyAudibleOutputCloseClaim>.stride)
-        carriedPostStage=\(MemoryLayout<InheritedRouteAvailabilityConstraint.CarriedPostConfigurationStage?>.stride)
-        processReceipt=\(MemoryLayout<ProcessAudioSessionConfigurationReceipt>.stride)
-        configuredReceipt=\(MemoryLayout<ConfiguredSessionReceipt>.stride)
-        activeReceipt=\(MemoryLayout<ActiveSessionReceipt>.stride)
-        transitionIdentity=\(MemoryLayout<ConfigurationTransitionIdentity>.stride)
-        postRouteBudget=\(MemoryLayout<PostConfigurationRouteBudget>.stride)
-        resetPostProof=\(MemoryLayout<ResetPostConfigurationProof>.stride)
-        resetValidatedTuple=\(MemoryLayout<(index: Int, identity: AudioSessionPhaseIdentity)>.stride)
-        resetValidatedTupleOptional=\(MemoryLayout<(index: Int, identity: AudioSessionPhaseIdentity)?>.stride)
-        """)
-        value.lifetime = .keepAlways
-        add(value)
-        // 仅ABI事实探针；allocation由唯一reservation验证，真实栈另做同源Debug/Release有限验证。
-        XCTAssertEqual(MemoryLayout<CC_SHA256_CTX>.stride, 104)
-    }
-
-    // 原逐SIL临时式69993等仅留历史诊断；64KiB统一由真实allocation门槛验证。
 
     func testAudioRecordRejectsTerminalCallForAnotherOriginalTicket() throws {
         let fixture = try ActualAudioActivationFixture(kind: 0)
@@ -1522,20 +1175,6 @@ private func makeLifecycleOwner(registry: ControlTaskRegistry, sdk: any Playback
 }
 
 /// 仅探针读取公开Array capacity；不从元素地址推测或读取heap header。
-private protocol NativeArrayAllocationObservation {
-    var observedCount: Int { get }
-    var observedCapacity: Int { get }
-    var observedElementStride: Int { get }
-    var observedStorageIdentity: UInt { get }
-}
-extension Array: NativeArrayAllocationObservation {
-    fileprivate var observedCount: Int { count }
-    fileprivate var observedCapacity: Int { capacity }
-    fileprivate var observedElementStride: Int { MemoryLayout<Element>.stride }
-    fileprivate var observedStorageIdentity: UInt { withUnsafeBufferPointer { UInt(bitPattern: $0.baseAddress) } }
-}
-
-/// 保存测试已由真实Registry发行的准确queued票；回调不读current、不构造phase或权限。
 private final class ParkedActivationDeadlineReceiver: PlaybackAudioSessionCompletionReceiving, @unchecked Sendable {
     private let owner: PlaybackAudioSessionOwner
     private let registry: ControlTaskRegistry
@@ -1597,52 +1236,6 @@ private final class ParkedActivationDeadlineReceiver: PlaybackAudioSessionComple
     }
 }
 
-final class AudioSessionCompletionObservation: PlaybackAudioSessionCompletionReceiving, @unchecked Sendable {
-    private let lock = NSLock()
-    private weak var registry: ControlTaskRegistry?
-    private var value: (AudioSessionBlockingCallPermit, AudioSessionBlockingCallCompletion)?
-    private var observations: [(AudioSessionBlockingCallPermit, AudioSessionBlockingCallCompletion)] = []
-    private var onExecutor = false
-    private var cellReadable = false
-    private weak var reenterOwner: PlaybackAudioSessionOwner?
-    private var shouldReenter: Bool
-    private var closed = false
-    private var deliveries = 0
-    private var reentry: AudioSessionCallStart?
-    private var nextTicket: ControlTaskTicket?
-    init(registry: ControlTaskRegistry, reenterOwner: PlaybackAudioSessionOwner? = nil) {
-        self.registry = registry
-        self.reenterOwner = reenterOwner
-        shouldReenter = reenterOwner != nil
-    }
-    var last: (AudioSessionBlockingCallPermit, AudioSessionBlockingCallCompletion)? { lock.withLock { value } }
-    var history: [(AudioSessionBlockingCallPermit, AudioSessionBlockingCallCompletion)] { lock.withLock { observations } }
-    var deliveredOnExecutor: Bool { lock.withLock { onExecutor } }
-    var cellWasReadable: Bool { lock.withLock { cellReadable } }
-    var deliveryCount: Int { lock.withLock { deliveries } }
-    var reentryResult: AudioSessionCallStart? { lock.withLock { reentry } }
-    var reentryTicket: ControlTaskTicket? { lock.withLock { nextTicket } }
-    func close() { lock.withLock { closed = true } }
-    func receiveAudioSessionCompletion(permit: AudioSessionBlockingCallPermit, completion: AudioSessionBlockingCallCompletion) {
-        let isolated = registry?.executor.isIsolated == true
-        let read = registry?.executor.safetyIngress.snapshot != nil
-        let next: ControlTaskTicket? = lock.withLock {
-            deliveries += 1
-            guard !closed else { return nil }
-            value = (permit, completion); onExecutor = isolated; cellReadable = read
-            observations.append((permit, completion))
-            guard shouldReenter, permit.operation == .currentRoute else { return nil }
-            shouldReenter = false
-            nextTicket = completion.followUp
-            return completion.followUp
-        }
-        if let next, let reenterOwner {
-            let result = reenterOwner.sample(next, receiver: self)
-            lock.withLock { reentry = result }
-        }
-    }
-}
-
 /// 只替代公开ObjC getter的底层对象，不参与registration、许可或路由Authority决策。
 private final class ObjectiveCRouteDouble: NSObject {
     private let outputObject: NSObject
@@ -1664,283 +1257,6 @@ private final class ObjectiveCDataSourceDouble: NSObject {
     init(_ value: NSObject) { dataSourceID = value }
 }
 
-@MainActor
-final class AudioSessionLifecycleTestHarness {
-    let allocator: PlaybackIdentityAllocator
-    let clock = ManualPlaybackClock(100)
-    let registry: ControlTaskRegistry
-    let sdk: AudioSessionSDKSpy
-    let owner: PlaybackAudioSessionOwner
-    let receiver: AudioSessionCompletionObservation
-
-    init(categoryResults: [AudioSessionSDKSpy.Result], multichannelFails: Bool = false,
-        randomFails: Bool = false, activationFailures: Int = 0, blockedEvent: AudioSessionSDKSpy.Event? = nil,
-        route: any AudioSessionRouteSnapshot = EmptySDKRouteSnapshot(), allocator: PlaybackIdentityAllocator = .init(),
-        categoryFailure: NSError? = nil) throws {
-        self.allocator = allocator
-        registry = ControlTaskRegistry(allocator: allocator, clock: clock)
-        sdk = AudioSessionSDKSpy(categoryResults: categoryResults, multichannelFails: multichannelFails,
-            executor: registry.executor, randomFails: randomFails, activationFailures: activationFailures,
-            blockedEvent: blockedEvent, route: route, categoryFailure: categoryFailure)
-        receiver = AudioSessionCompletionObservation(registry: registry)
-        owner = try PlaybackAudioSessionOwner(registry: registry, sdk: sdk)
-    }
-
-    func prepareAcquisition(reset: Bool = false, parentCap: UInt64 = 40_000_000_000,
-        mandatorySuffix: UInt64 = 3_000_000_000) throws -> ControlTaskTicket {
-        let session = PlaybackSessionIdentity(sessionID: try allocator.next(in: .session), requestID: UUID())
-        let parent = CurrentPlaybackOperationDeadlineTicket.coldStart(.init(
-            identity: .init(sessionIdentity: session, nonce: try allocator.next(in: .deadline)), kind: .coldStart,
-            originInstant: clock.nowNanoseconds, cap: parentCap, accumulatedEffectiveTime: 0,
-            runningSince: nil, freezeGeneration: 0))
-        if reset {
-            let root = try capturedResetRoot(registry)
-            let proof = try XCTUnwrap(registry.issueEmptyOutputResetDrainProof(root: root))
-            return try XCTUnwrap(registry.beginResetOutputAcquisition(session: session, parent: parent,
-                admission: .init(proof: proof, mandatorySuffix: mandatorySuffix, inheritedRouteAvailabilityConstraint: nil)))
-        }
-        return try XCTUnwrap(registry.beginOutputAcquisition(session: session, parent: parent,
-            resetRecoveryMandatorySuffix: mandatorySuffix))
-    }
-
-    @discardableResult
-    func acquire(reset: Bool = false, parentCap: UInt64 = 40_000_000_000,
-        mandatorySuffix: UInt64 = 3_000_000_000) async throws -> OutputAcquisitionHandoff {
-        let acquisition = try prepareAcquisition(reset: reset, parentCap: parentCap, mandatorySuffix: mandatorySuffix)
-        XCTAssertTrue(try owner.startAcquisition(acquisition, receiver: receiver))
-        // 只观察真实ready-to-commit结果，不制造配置phase、receipt或reservation proof。
-        for _ in 0..<500 {
-            if let token = registry.outputAcquisitionCommitSnapshot() {
-                guard case .committed(let handoff) = try registry.commitAcquisitionRelayAndContext(token) else {
-                    throw HarnessFailure.handoff
-                }
-                return handoff
-            }
-            try await Task.sleep(for: .milliseconds(2))
-        }
-        throw HarnessFailure.didNotBecomeReady
-    }
-    func release(_ handoff: OutputAcquisitionHandoff) async throws {
-        let handle = try XCTUnwrap(owner.registration(for: handoff.committed.relayIdentity.acquisitionTicket))
-        let context = try XCTUnwrap(registry.outputResourceContextSnapshot())
-        let coordinator = OutputCleanupCoordinator(registry: registry)
-        let cleanup = try XCTUnwrap(coordinator.begin(contextNonce: context.contextNonce,
-            reason: .stop, at: clock.nowNanoseconds))
-        let reservation = try XCTUnwrap(registry.cleanupReservationSnapshot())
-        let monitor = try XCTUnwrap(coordinator.advance(owner: cleanup))
-        XCTAssertTrue(registry.claimStart(monitor))
-        XCTAssertTrue(handle.stop(monitor))
-        if case .requiresDeactivate = graphOwnedDeactivation(registry) {
-            let deactivate = try XCTUnwrap(coordinator.advance(owner: cleanup))
-            XCTAssertEqual(owner.invoke(deactivate, receiver: receiver), .started)
-            for _ in 0..<500 {
-                if case .deactivationSettled = graphOwnedDeactivation(registry) { break }
-                try await Task.sleep(for: .milliseconds(2))
-            }
-            guard case .deactivationSettled = graphOwnedDeactivation(registry) else { throw HarnessFailure.didNotBecomeReady }
-        }
-        let release = try XCTUnwrap(coordinator.advance(owner: cleanup))
-        var runner = registry.claimOwnedResourceReleaseRunner(release)
-        XCTAssertNotNil(runner)
-        XCTAssertTrue(registry.complete(release))
-        runner = nil
-        XCTAssertTrue(registry.complete(reservation.task(for: .owner)))
-        XCTAssertTrue(registry.releaseCleanupReservation(reservation.ticket))
-        XCTAssertNil(registry.ownedResourceSnapshot())
-        XCTAssertNil(registry.outputRouteObservationSnapshot())
-    }
-    enum HarnessFailure: Error { case handoff, didNotBecomeReady }
-}
-
-final class AudioSessionSDKSpy: PlaybackAudioSessionSDK, @unchecked Sendable {
-    enum Result { case success, failure }
-    enum Event: Equatable {
-        case category(AudioSessionActualPolicy), multichannel, activate, deactivate, route
-    }
-    enum Failure: Error { case sdk }
-    enum ReentrantAction: CaseIterable { case began, reset, stop }
-    private let lock = NSLock()
-    private weak var executor: PlaybackControlExecutor?
-    private var categoryResults: [Result]
-    private let categoryFailure: NSError?
-    private let multichannelFails: Bool
-    private let randomFails: Bool
-    private var activationFailures: Int
-    private var activationResult = true
-    private var deactivationResult = true
-    private var blockedEvent: Event?
-    private let route: any AudioSessionRouteSnapshot
-    private let enteredBlocked = DispatchSemaphore(value: 0)
-    private let unblock = DispatchSemaphore(value: 0)
-    private var asyncBlockedCall: CheckedContinuation<Void, Never>?
-    private var recorded: [Event] = []
-    private var mainThread = false
-    private var controlExecutor = false
-    private var concurrent = 0
-    private var maximum = 0
-    private var randomInvocations = 0
-    private weak var reentrantRegistry: ControlTaskRegistry?
-    private var reentrantStage: Event?
-    private var reentrantAction: ReentrantAction?
-    private var reentrantContextNonce: UInt64 = 0
-    private var reentrantInstant: UInt64 = 0
-    private var reentrantCompleted = false
-
-    init(categoryResults: [Result], multichannelFails: Bool, executor: PlaybackControlExecutor,
-        randomFails: Bool = false, activationFailures: Int = 0, blockedEvent: Event? = nil,
-        route: any AudioSessionRouteSnapshot = EmptySDKRouteSnapshot(), categoryFailure: NSError? = nil) {
-        self.categoryResults = categoryResults
-        self.categoryFailure = categoryFailure
-        self.multichannelFails = multichannelFails
-        self.executor = executor
-        self.randomFails = randomFails
-        self.activationFailures = activationFailures
-        self.blockedEvent = blockedEvent
-        self.route = route
-    }
-    var nativeActivationResult: Bool {
-        get { lock.withLock { activationResult } }
-        set { lock.withLock { activationResult = newValue } }
-    }
-    var nativeDeactivationResult: Bool {
-        get { lock.withLock { deactivationResult } }
-        set { lock.withLock { deactivationResult = newValue } }
-    }
-    var events: [Event] { lock.withLock { recorded } }
-    var usedMainThread: Bool { lock.withLock { mainThread } }
-    var usedControlExecutor: Bool { lock.withLock { controlExecutor } }
-    var maximumConcurrentCalls: Int { lock.withLock { maximum } }
-    var randomInvocationCount: Int { lock.withLock { randomInvocations } }
-    var reentrantCallCompleted: Bool { lock.withLock { reentrantCompleted } }
-    func armReentrancy(stage: Event, action: ReentrantAction, registry: ControlTaskRegistry,
-        contextNonce: UInt64, instant: UInt64) {
-        lock.withLock {
-            reentrantStage = stage; reentrantAction = action; reentrantRegistry = registry
-            reentrantContextNonce = contextNonce; reentrantInstant = instant
-        }
-    }
-    func waitForBlockedCall() -> Bool { enteredBlocked.wait(timeout: .now() + 2) == .success }
-    func releaseBlockedCall() {
-        let continuation = lock.withLock { () -> CheckedContinuation<Void, Never>? in
-            if let continuation = asyncBlockedCall {
-                asyncBlockedCall = nil
-                return continuation
-            }
-            return nil
-        }
-        continuation?.resume()
-        unblock.signal()
-    }
-    func armBlocking(_ event: Event) { lock.withLock { blockedEvent = event } }
-
-    func setPlaybackCategory(policy: AudioSessionActualPolicy) throws {
-        enter(.category(policy))
-        defer { leave() }
-        let result = lock.withLock { categoryResults.isEmpty ? .success : categoryResults.removeFirst() }
-        if result == .failure {
-            if let categoryFailure { throw categoryFailure }
-            throw Failure.sdk
-        }
-    }
-    func setSupportsMultichannelContent() throws {
-        enter(.multichannel)
-        defer { leave() }
-        if multichannelFails { throw Failure.sdk }
-    }
-    func activate() async throws -> Bool {
-        await enterAsync(.activate)
-        defer { leave() }
-        let failed = lock.withLock {
-            guard activationFailures > 0 else { return false }
-            activationFailures -= 1
-            return true
-        }
-        if failed { throw Failure.sdk }
-        return nativeActivationResult
-    }
-    func deactivate() async throws -> Bool {
-        await enterAsync(.deactivate)
-        defer { leave() }
-        return nativeDeactivationResult
-    }
-    func currentRoute() -> any AudioSessionRouteSnapshot {
-        enter(.route)
-        defer { leave() }
-        return route
-    }
-    func fillRandomBytes(_ bytes: UnsafeMutableRawBufferPointer) -> Bool {
-        lock.withLock { randomInvocations += 1 }
-        guard !randomFails else { return false }
-        guard let base = bytes.baseAddress else { return false }
-        return SecRandomCopyBytes(kSecRandomDefault, bytes.count, base) == errSecSuccess
-    }
-
-    private func enter(_ event: Event) {
-        if recordEntry(event) {
-            enteredBlocked.signal()
-            unblock.wait()
-        }
-    }
-
-    private func enterAsync(_ event: Event) async {
-        guard recordEntry(event) else { return }
-        await withCheckedContinuation { continuation in
-            lock.withLock {
-                precondition(asyncBlockedCall == nil, "Only one physical SDK call may be suspended")
-                asyncBlockedCall = continuation
-            }
-            // Publish entry only after the continuation is installed. A sync route release
-            // must not accidentally release the later native activation as well.
-            enteredBlocked.signal()
-        }
-    }
-
-    private func recordEntry(_ event: Event) -> Bool {
-        lock.withLock {
-            recorded.append(event)
-            mainThread = mainThread || Thread.isMainThread
-            controlExecutor = controlExecutor || executor?.isIsolated == true
-            concurrent += 1
-            maximum = max(maximum, concurrent)
-        }
-        // 只模拟底层framework在SDK调用线程同步回调；事件仍走真实Cell/资源入口。
-        let reentry = lock.withLock { () -> (ReentrantAction, ControlTaskRegistry, UInt64, UInt64)? in
-            guard event == reentrantStage, let action = reentrantAction, let registry = reentrantRegistry else { return nil }
-            reentrantAction = nil
-            return (action, registry, reentrantContextNonce, reentrantInstant)
-        }
-        if let (action, registry, contextNonce, instant) = reentry {
-            let completed: Bool
-            switch action {
-            case .began:
-                registry.executor.safetyIngress.performSyncIngress(.interruptionBegan)
-                completed = true
-            case .reset:
-                registry.executor.safetyIngress.performSyncIngress(.mediaServicesReset)
-                completed = true
-            case .stop:
-                completed = (try? registry.beginOutputTransition(contextNonce: contextNonce, reason: .stop,
-                    anchorInstant: instant, teardown: true)) != nil
-            }
-            lock.withLock { reentrantCompleted = completed }
-        }
-        return lock.withLock { event == blockedEvent }
-    }
-    private func leave() { lock.withLock { concurrent -= 1 } }
-}
-
-final class EmptySDKRouteSnapshot: AudioSessionRouteSnapshot, Sendable {
-    var endpointCount: Int { 0 }
-    func endpoint(at index: Int) -> AudioSessionRouteEndpoint { preconditionFailure("空SDK路由没有端点") }
-}
-
-final class BuiltInSDKRouteSnapshot: AudioSessionRouteSnapshot, Sendable {
-    var endpointCount: Int { 1 }
-    func endpoint(at index: Int) -> AudioSessionRouteEndpoint {
-        .init(uid: "sdk-speaker", portType: AVAudioSession.Port.builtInSpeaker.rawValue as NSString, dataSource: .missing)
-    }
-}
-
 /// Test-owned rendezvous; production keeps no hook, semaphore, or additional callback record.
 private final class AudioSessionCallbackTailGate: @unchecked Sendable {
     private let semaphore = DispatchSemaphore(value: 0)
@@ -1952,18 +1268,3 @@ private final class AudioSessionCallbackTailGate: @unchecked Sendable {
     var isCompleted: Bool { lock.withLock { completed } }
 }
 
-/// Read the existing progress slot under its own lock; never create or replace a production waiter.
-private func audioSessionCleanupWaitIsParked(_ registry: ControlTaskRegistry) -> Bool {
-    guard let owner = registry.outputResourceContextSnapshot()?.owner else { return false }
-    let signal = registry.progressSignal
-    guard let lock = Mirror(reflecting: signal).children.first(where: { $0.label == "lock" })?.value as? NSLock else {
-        return false
-    }
-    return lock.withLock {
-        guard let waiter = Mirror(reflecting: signal).children.first(where: { $0.label == "waiter" })?.value,
-              let value = Mirror(reflecting: waiter).children.first?.value,
-              let key = Mirror(reflecting: value).children.first(where: { $0.label == "key" })?.value
-                as? PlaybackControlProgressSignal.Key else { return false }
-        return key.phase == 2 && key.nonce == owner.identity.nonce
-    }
-}

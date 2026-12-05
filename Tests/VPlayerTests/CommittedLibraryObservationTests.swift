@@ -6,7 +6,9 @@ import Foundation
 import SwiftData
 import XCTest
 @testable import VPlayerCore
+#if !VPLAYER_MACOS_HEADLESS_TESTS
 @testable import VPlayer
+#endif
 
 @MainActor
 final class CommittedLibraryObservationTests: XCTestCase {

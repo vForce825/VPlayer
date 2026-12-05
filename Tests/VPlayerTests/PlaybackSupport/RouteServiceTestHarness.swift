@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // SPDX-FileComment: Apple App Store distribution is additionally permitted by LICENSE.APPSTORE-EXCEPTION.
 
+import AVFAudio
 import Foundation
 import XCTest
 @testable import VPlayerPlayback
@@ -17,7 +18,7 @@ final class RouteServiceTestHarness: @unchecked Sendable {
     var routeGetterMaximumConcurrency: Int = 0
     var categoryCallCount: Int = 0
     var registration: PlaybackAudioSessionRegistration?
-    
+
     let allocator: PlaybackIdentityAllocator
     let clock: ManualPlaybackClock
     let registry: ControlTaskRegistry
@@ -25,7 +26,7 @@ final class RouteServiceTestHarness: @unchecked Sendable {
     let owner: PlaybackAudioSessionOwner
     let service: PlaybackAudioRouteService
     let notificationCenter: NotificationCenter
-    
+
     init(initialPorts: PlaybackRoutePorts, notificationCenter: NotificationCenter = NotificationCenter()) {
         self.initialPorts = initialPorts
         self.allocator = PlaybackIdentityAllocator()
@@ -34,7 +35,11 @@ final class RouteServiceTestHarness: @unchecked Sendable {
         self.sdk = FakeAudioSessionSDK(initialPorts: initialPorts)
         self.owner = try! PlaybackAudioSessionOwner(registry: registry, sdk: sdk)
         self.notificationCenter = notificationCenter
-        self.service = PlaybackAudioRouteService(registry: registry, owner: owner, notificationCenter: notificationCenter)
+        self.service = PlaybackAudioRouteService(
+            registry: registry,
+            owner: owner,
+            notificationCenter: notificationCenter
+        )
         self.sdk.harness = self
     }
 
@@ -45,10 +50,8 @@ final class RouteServiceTestHarness: @unchecked Sendable {
             _ = registry.requestCancel(current)
             _ = registry.cancelAcquisitionSession()
             currentAcquisitionTicket = nil
-            try? await Task.sleep(nanoseconds: 10_000_000)
-            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-                registry.executor.submit { continuation.resume() }
-            }
+            await owner.debugBlockingCallLane.debugDrainSyncQueue()
+            await controlExecutorFence(registry)
         }
 
         service.addSubscriber { [weak self] snap in
@@ -62,7 +65,7 @@ final class RouteServiceTestHarness: @unchecked Sendable {
                 self?.committedBackend = nil
             }
         }
-        
+
         let session = PlaybackSessionIdentity(sessionID: try allocator.next(in: .session), requestID: UUID())
         let parent = CurrentPlaybackOperationDeadlineTicket.coldStart(.init(
             identity: .init(sessionIdentity: session, nonce: try allocator.next(in: .deadline)),
@@ -73,11 +76,15 @@ final class RouteServiceTestHarness: @unchecked Sendable {
             runningSince: nil,
             freezeGeneration: 0
         ))
-        let acquisition = try registry.beginOutputAcquisition(session: session, parent: parent, resetRecoveryMandatorySuffix: 3_000_000_000)!
+        let acquisition = try registry.beginOutputAcquisition(
+            session: session,
+            parent: parent,
+            resetRecoveryMandatorySuffix: 3_000_000_000
+        )!
         self.currentAcquisitionTicket = acquisition
-        
+
         let _ = try owner.startAcquisition(acquisition, receiver: service)
-        
+
         do {
             try await flushCommits()
         } catch {
@@ -85,22 +92,18 @@ final class RouteServiceTestHarness: @unchecked Sendable {
         }
     }
 
-
     func flushCommits() async throws {
-        var token: OutputAcquisitionCommitToken? = nil
-        for _ in 0..<500 {
-            token = registry.outputAcquisitionCommitSnapshot()
-            if token != nil { break }
-            if registry.executor.safetyIngress.snapshot.interruptionVeto { break }
-            try? await Task.sleep(nanoseconds: 2_000_000)
+        let ready = await waitForControlCondition(registry: registry, owner: owner) { [registry] in
+            registry.outputAcquisitionCommitSnapshot() != nil
+                || registry.executor.safetyIngress.snapshot.interruptionVeto
         }
-        guard let validToken = token else {
+        guard ready, let validToken = registry.outputAcquisitionCommitSnapshot() else {
             if registry.executor.safetyIngress.snapshot.interruptionVeto {
                 return
             }
             throw NSError(domain: "Token never generated", code: 1, userInfo: nil)
         }
-        
+
         var handoff: OutputAcquisitionHandoff? = nil
         var currentToken = validToken
         for _ in 0..<50 {
@@ -115,56 +118,49 @@ final class RouteServiceTestHarness: @unchecked Sendable {
             }
             if handoff != nil { break }
         }
-        guard let finalHandoff = handoff else { throw NSError(domain: "Failed to commit after retries", code: 1) }
-        guard let registration = owner.registration(for: finalHandoff.committed.relayIdentity.acquisitionTicket) else { throw NSError(domain: "Missing registration", code: 1, userInfo: nil) }
+        guard let finalHandoff = handoff else {
+            throw NSError(domain: "Failed to commit after retries", code: 1)
+        }
+        guard let registration = owner.registration(for: finalHandoff.committed.relayIdentity.acquisitionTicket) else {
+            throw NSError(domain: "Missing registration", code: 1, userInfo: nil)
+        }
         self.registration = registration
         service.bindSession(registration: registration, initialSampler: finalHandoff.sampler)
-        
-        // getter进入不等于真实completion/arm完成；虚拟时钟只在实际排期后推进。
-        for _ in 0..<500 {
-            if clock.hasScheduledDeadlineTimer { return }
-            try await Task.sleep(nanoseconds: 2_000_000)
+
+        let armed = await waitForControlCondition(registry: registry, owner: owner) { [clock] in
+            clock.hasScheduledDeadlineTimer
         }
-        throw NSError(domain: "Route stability was not scheduled", code: 3)
+        guard armed else {
+            throw NSError(domain: "Route stability was not scheduled", code: 3)
+        }
     }
 
     func flushRouteSampler() async throws {
-        var token: ControlTaskTicket? = nil
-        for _ in 0..<500 {
-            if case .pending(let pending) = registry.outputRouteObservationSnapshot(), let sampler = pending.sampler {
-                token = sampler
-                break
+        let samplerReady = await waitForControlCondition(registry: registry, owner: owner) { [registry] in
+            if case .pending(let pending) = registry.outputRouteObservationSnapshot(), pending.sampler != nil {
+                return true
             }
-            try? await Task.sleep(nanoseconds: 2_000_000)
-            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-                registry.executor.submit { continuation.resume() }
-            }
+            return false
         }
-        guard let validToken = token else {
+        guard samplerReady,
+              case .pending(let pending) = registry.outputRouteObservationSnapshot(),
+              let validToken = pending.sampler else {
             throw NSError(domain: "Sampler never generated", code: 2, userInfo: nil)
         }
         _ = owner.sample(validToken, receiver: service)
-        for _ in 0..<500 {
-            if case .terminal(.completed) = registry.phase(of: validToken) { break }
-            try await Task.sleep(nanoseconds: 2_000_000)
+        _ = await waitForControlCondition(registry: registry, owner: owner) { [registry] in
+            registry.phase(of: validToken) == .terminal(.completed)
         }
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            registry.executor.submit { continuation.resume() }
-        }
+        await controlExecutorFence(registry)
     }
 
     func advanceThroughStabilityWindow() async {
         clock.advance(nanoseconds: 125_000_000)
-        for _ in 0..<20 {
-            try? await Task.sleep(nanoseconds: 2_000_000)
-            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-                registry.executor.submit { continuation.resume() }
-            }
-        }
+        await controlExecutorFence(registry)
+        await owner.debugBlockingCallLane.debugDrainSyncQueue()
+        await controlExecutorFence(registry)
     }
 }
-
-import AVFAudio
 
 final class FakeSDKRouteSnapshot: AudioSessionRouteSnapshot, @unchecked Sendable {
     let ports: PlaybackRoutePorts
@@ -214,7 +210,7 @@ final class FakeAudioSessionSDK: PlaybackAudioSessionSDK, @unchecked Sendable {
     let lock = NSLock()
     private var outputLatency: TimeInterval = 0
     private var ioBufferDuration: TimeInterval = 0
-    
+
     init(initialPorts: PlaybackRoutePorts) {
         self.initialPorts = initialPorts
     }
@@ -225,7 +221,7 @@ final class FakeAudioSessionSDK: PlaybackAudioSessionSDK, @unchecked Sendable {
             self.ioBufferDuration = ioBufferDuration
         }
     }
-    
+
     func setPlaybackCategory(policy: AudioSessionActualPolicy) throws {
         lock.withLock {
             categoryCallCount += 1
@@ -236,11 +232,11 @@ final class FakeAudioSessionSDK: PlaybackAudioSessionSDK, @unchecked Sendable {
             throw NSError(domain: "AVAudioSession", code: -1)
         }
     }
-    
+
     func setSupportsMultichannelContent() throws {
         lock.withLock { calls.append(.multichannel) }
     }
-    
+
     func activate() async throws -> Bool {
         let (cb, err) = lock.withLock { () -> ((@Sendable () -> Void)?, (any Error)?) in
             activateCallCount += 1
@@ -252,6 +248,7 @@ final class FakeAudioSessionSDK: PlaybackAudioSessionSDK, @unchecked Sendable {
         if let err { throw err }
         return true
     }
+
     func deactivate() async throws -> Bool {
         let cb = lock.withLock { () -> (@Sendable () -> Void)? in
             deactivateCallCount += 1
@@ -261,7 +258,7 @@ final class FakeAudioSessionSDK: PlaybackAudioSessionSDK, @unchecked Sendable {
         cb?()
         return true
     }
-    
+
     func currentRoute() -> any AudioSessionRouteSnapshot {
         let captured = lock.withLock {
             currentConcurrency += 1

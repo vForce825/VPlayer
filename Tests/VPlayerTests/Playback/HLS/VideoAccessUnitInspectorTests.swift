@@ -1024,7 +1024,7 @@ private func h264SPS(
     colorMatrix: UInt8 = 9,
     chromaLocationType: UInt32? = 0
 ) -> Data {
-    var bits = TestBitWriter()
+    var bits = BitstreamTestWriter()
     bits.write(100, count: 8) // profile_idc
     bits.write(UInt64(compatibilityFlags), count: 8) // constraint flags
     bits.write(UInt64(levelIDC), count: 8)
@@ -1064,7 +1064,7 @@ private func h264PPS(
     spsID: UInt32 = 0,
     extraSyntaxBit: Bool = false
 ) -> Data {
-    var bits = TestBitWriter()
+    var bits = BitstreamTestWriter()
     bits.writeUE(id)
     bits.writeUE(spsID)
     bits.write(0, count: 1) // entropy_coding_mode_flag
@@ -1088,7 +1088,7 @@ private func h264Slice(
     ppsID: UInt32 = 0,
     firstMBInSlice: UInt32 = 0
 ) -> Data {
-    var bits = TestBitWriter()
+    var bits = BitstreamTestWriter()
     bits.writeUE(firstMBInSlice)
     bits.writeUE(nalType == 5 ? 2 : 0) // I/P
     bits.writeUE(ppsID) // pic_parameter_set_id
@@ -1096,7 +1096,7 @@ private func h264Slice(
 }
 
 private func writeH264VUI(
-    _ bits: inout TestBitWriter,
+    _ bits: inout BitstreamTestWriter,
     colorPrimaries: UInt8,
     colorTransfer: UInt8,
     colorMatrix: UInt8,
@@ -1173,7 +1173,7 @@ private func hevcParameterSets() -> [Data] {
 }
 
 private func hevcVPS() -> Data {
-    var bits = TestBitWriter()
+    var bits = BitstreamTestWriter()
     bits.write(0, count: 4) // vps_video_parameter_set_id
     bits.write(1, count: 1) // vps_base_layer_internal_flag
     bits.write(1, count: 1) // vps_base_layer_available_flag
@@ -1223,7 +1223,7 @@ private func hevcSPS(
     fieldSeqFlag: Bool = false,
     frameFieldInfoPresentFlag: Bool = false
 ) -> Data {
-    var bits = TestBitWriter()
+    var bits = BitstreamTestWriter()
     bits.write(0, count: 4) // sps_video_parameter_set_id
     bits.write(0, count: 3) // sps_max_sub_layers_minus1
     bits.write(1, count: 1) // sps_temporal_id_nesting_flag
@@ -1292,7 +1292,7 @@ private func hevcSPS(
 }
 
 private func hevcReservedSubLayerSPS() -> Data {
-    var bits = TestBitWriter()
+    var bits = BitstreamTestWriter()
     bits.write(0, count: 4)
     bits.write(7, count: 3) // 标准保留值，合法范围是 0...6。
     bits.write(1, count: 1)
@@ -1300,7 +1300,7 @@ private func hevcReservedSubLayerSPS() -> Data {
 }
 
 private func hevcPPS() -> Data {
-    var bits = TestBitWriter()
+    var bits = BitstreamTestWriter()
     bits.writeUE(0)
     bits.writeUE(0)
     bits.write(0, count: 1) // dependent_slice_segments_enabled_flag
@@ -1340,7 +1340,7 @@ private func hevcSlice(
     nalType: UInt8,
     firstSliceSegmentInPicture: Bool = true
 ) -> Data {
-    var bits = TestBitWriter()
+    var bits = BitstreamTestWriter()
     bits.write(firstSliceSegmentInPicture ? 1 : 0, count: 1)
     if (16...23).contains(nalType) { bits.write(0, count: 1) }
     bits.writeUE(0) // slice_pic_parameter_set_id
@@ -1348,7 +1348,7 @@ private func hevcSlice(
 }
 
 private func writeHEVCVUI(
-    _ bits: inout TestBitWriter,
+    _ bits: inout BitstreamTestWriter,
     colorPrimaries: UInt8,
     colorTransfer: UInt8,
     colorMatrix: UInt8,
@@ -1392,78 +1392,19 @@ private func writeHEVCVUI(
 }
 
 private func annexB(_ units: [Data]) -> Data {
-    var data = Data()
-    for unit in units {
-        data.append(contentsOf: [0, 0, 0, 1])
-        data.append(unit)
-    }
-    return data
+    BitstreamTestWriter.annexB(units)
 }
 
 private func makeH264NAL(header: UInt8, rbsp: Data) -> Data {
-    Data([header]) + escapeRBSP(rbsp)
+    BitstreamTestWriter.makeH264NAL(header: header, rbsp: rbsp)
 }
 
 private func makeHEVCNAL(type: UInt8, rbsp: Data) -> Data {
-    Data([type << 1, 0x01]) + escapeRBSP(rbsp)
-}
-
-private func escapeRBSP(_ rbsp: Data) -> Data {
-    var result = Data()
-    var zeroCount = 0
-    for byte in rbsp {
-        if zeroCount >= 2, byte <= 3 {
-            result.append(3)
-            zeroCount = 0
-        }
-        result.append(byte)
-        zeroCount = byte == 0 ? zeroCount + 1 : 0
-    }
-    return result
+    BitstreamTestWriter.makeHEVCNAL(type: type, rbsp: rbsp)
 }
 
 private func appendBigEndian<T: FixedWidthInteger>(_ value: T, to data: inout Data) {
-    var value = value.bigEndian
-    Swift.withUnsafeBytes(of: &value) { data.append(contentsOf: $0) }
-}
-
-private struct TestBitWriter {
-    private var bytes: [UInt8] = []
-    private var current: UInt8 = 0
-    private var usedBits = 0
-
-    mutating func write(_ value: UInt64, count: Int) {
-        precondition((0...64).contains(count))
-        for shift in stride(from: count - 1, through: 0, by: -1) {
-            current = (current << 1) | UInt8((value >> UInt64(shift)) & 1)
-            usedBits += 1
-            if usedBits == 8 {
-                bytes.append(current)
-                current = 0
-                usedBits = 0
-            }
-        }
-    }
-
-    mutating func writeUE(_ value: UInt32) {
-        let codeNum = UInt64(value) + 1
-        let bitCount = 64 - codeNum.leadingZeroBitCount
-        if bitCount > 1 { write(0, count: bitCount - 1) }
-        write(codeNum, count: bitCount)
-    }
-
-    mutating func writeSE(_ value: Int32) {
-        let magnitude = UInt64(value >= 0 ? Int64(value) : -Int64(value))
-        let codeNum = value > 0 ? magnitude * 2 - 1 : magnitude * 2
-        precondition(codeNum <= UInt64(UInt32.max))
-        writeUE(UInt32(codeNum))
-    }
-
-    mutating func finishRBSP() -> Data {
-        write(1, count: 1)
-        if usedBits != 0 { write(0, count: 8 - usedBits) }
-        return Data(bytes)
-    }
+    BitstreamTestWriter.appendBigEndian(value, to: &data)
 }
 
 enum SyntheticHEVCTestFixture {

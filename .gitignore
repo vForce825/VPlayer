@@ -17,3 +17,10 @@ build/
 *.log
 
 /Vendor/FFmpeg/Artifacts-macOS/
+
+# Local-only E2E acceptance configuration and private playlists
+/.local/
+/.vplayer-e2e.local.json
+*.local.m3u
+*.local.m3u8
+

@@ -128,6 +128,10 @@ class PlaybackAudioSessionOwner: PlaybackAudioSessionCompletionReceiving, @unche
     let monitor: SystemAudioEventMonitor
     private let lane: AudioSessionBlockingCallLane
 
+    #if DEBUG
+    var debugBlockingCallLane: AudioSessionBlockingCallLane { lane }
+    #endif
+
     init(
         registry: ControlTaskRegistry = ControlTaskRegistry(),
         sdk: (any PlaybackAudioSessionSDK)? = nil,

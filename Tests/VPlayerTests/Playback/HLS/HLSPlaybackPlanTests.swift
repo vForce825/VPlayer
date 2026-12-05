@@ -256,6 +256,88 @@ final class HLSPlaybackPlanTests: XCTestCase {
         PlaybackPipelineEventStorage.validateLayout()
     }
 
+    // MARK: - Compressed Audio Route Policy
+
+    func testSourceLCDecisionIsIndependentOfVideoProcessing() {
+        for hasVideo in [false, true] {
+            for priming: HLSSourceAudioPriming in [.notSignaledPreserveTimestamps,
+                .explicit(leadingSamples: 0, trailingSamples: 0)] {
+                let facts = Self.compressedRouteAAC(priming: priming)
+                XCTAssertEqual(HLSAudioProcessingPolicy.select(source: facts,
+                    capabilities: .init(compressedAudioCodecs: [.aac]), hasVideo: hasVideo), .passthrough(.aac))
+            }
+        }
+    }
+
+    func testUnknownOrNonzeroSourceTrimCannotUseOutputEncoderCalibration() {
+        for priming: HLSSourceAudioPriming in [.unknown, .explicit(leadingSamples: 1, trailingSamples: 0),
+            .explicit(leadingSamples: 0, trailingSamples: 1)] {
+            XCTAssertEqual(HLSAudioProcessingPolicy.select(source: Self.compressedRouteAAC(priming: priming),
+                capabilities: .init(compressedAudioCodecs: [.aac]), hasVideo: true), .compatibleAAC)
+        }
+    }
+
+    func testMissingAACCapabilityConfigurationAndLayoutChooseCompatibility() {
+        XCTAssertEqual(HLSAudioProcessingPolicy.select(source: Self.compressedRouteAAC(), capabilities: .init(),
+            hasVideo: false), .compatibleAAC)
+        for facts in [Self.compressedRouteAAC(config: Data()), Self.compressedRouteAAC(config: Data([0x2B, 0x11, 0x88, 0x00])),
+                      Self.compressedRouteAAC(mask: 0), Self.compressedRouteAAC(mask: 4), Self.compressedRouteAAC(validated: false)] {
+            XCTAssertEqual(HLSAudioProcessingPolicy.select(source: facts,
+                capabilities: .init(compressedAudioCodecs: [.aac]), hasVideo: false), .compatibleAAC)
+        }
+    }
+
+    func testDolbyCodecSetAloneIsNeverConfigurationAdmission() {
+        for codec: AudioCodec in [.ac3, .eac3] {
+            let facts = Self.compressedRouteDolby(codec)
+            XCTAssertEqual(HLSAudioProcessingPolicy.select(source: facts,
+                capabilities: .init(compressedAudioCodecs: [codec]), hasVideo: true), .compatibleAAC)
+            let candidate = HLSCompressedAudioAdmissionCandidate(codec: codec, profile: facts.profile,
+                sampleRate: 48_000, channelCount: 6, channelMask: 0x60F,
+                decoderConfiguration: Data(), outputRouteIdentifier: "test-original-route",
+                requiresAACCompatibilityRendition: false)
+            let capabilities = HLSOutputCapabilities(compressedAudioCodecs: [codec],
+                compressedAudioAdmissionCandidates: [candidate])
+            XCTAssertEqual(HLSAudioProcessingPolicy.select(source: facts,
+                capabilities: capabilities, hasVideo: true), .passthrough(codec))
+            XCTAssertTrue(capabilities.verifiedCompressedAudioConfigurations.isEmpty,
+                "A route candidate still requires real first-writer and emitted-init proof")
+        }
+    }
+
+    func testRequiredMissingAACSiblingDoesNotHideLaterEligibleConfiguration() {
+        let facts = Self.compressedRouteDolby(.ac3)
+        func configuration(required: Bool) -> HLSVerifiedCompressedAudioConfiguration {
+            .init(codec: .ac3, profile: 8, sampleRate: 48_000, channelCount: 6,
+                channelMask: 0x60F, decoderConfiguration: Data(), outputRouteIdentifier: "test-route",
+                requiresAACCompatibilityRendition: required)
+        }
+        XCTAssertEqual(HLSAudioProcessingPolicy.select(source: facts, capabilities:
+            .init(compressedAudioCodecs: [.ac3], verifiedCompressedAudioConfigurations: [configuration(required: true)]),
+            hasVideo: true), .compatibleAAC)
+        XCTAssertEqual(HLSAudioProcessingPolicy.select(source: facts, capabilities:
+            .init(compressedAudioCodecs: [.ac3], verifiedCompressedAudioConfigurations:
+                [configuration(required: true), configuration(required: false)]),
+            hasVideo: true), .passthrough(.ac3))
+    }
+
+    private static func compressedRouteAAC(
+        priming: HLSSourceAudioPriming = .notSignaledPreserveTimestamps,
+        config: Data = Data([0x11, 0x90]),
+        mask: UInt64 = 3,
+        validated: Bool = true
+    ) -> HLSSourceAudioFacts {
+        .init(codec: .aac, profile: 1, sampleRate: 48_000, channelCount: 2, channelMask: mask,
+            decoderConfiguration: config, priming: priming, service: .independentMain,
+            formatValidated: validated)
+    }
+
+    private static func compressedRouteDolby(_ codec: AudioCodec) -> HLSSourceAudioFacts {
+        .init(codec: codec, profile: codec == .ac3 ? 8 : 16, sampleRate: 48_000,
+            channelCount: 6, channelMask: 0x60F, priming: .notSignaledPreserveTimestamps,
+            service: .independentMain, formatValidated: true)
+    }
+
     private func source(master: Bool = false, raw: Bool = false, managed: Bool = false, declaration: String = "") throws -> ResolvedPlaybackSource {
         let context = try sourceContext(attributes: managed ? ["User-Agent": "fixture"] : [:])
         if raw { return .init(context: context, responseURL: context.entryURL, generation: 1, topology: .media(Data([0x47]))) }

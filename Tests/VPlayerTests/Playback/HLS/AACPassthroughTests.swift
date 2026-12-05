@@ -154,15 +154,15 @@ final class AACPassthroughTests: XCTestCase {
                 priming: .notSignaledPreserveTimestamps, service: .independentMain, formatValidated: true)
             let configuration = try SourceAACWriterConfiguration(first: unit, source: facts, binding: Self.binding())
             let cookie = try AudioSpecificConfig.parse(asc).coreAudioMagicCookie
-            let bytes = CompressedAudioInitializationTests.initialization(entry: "mp4a",
-                children: CompressedAudioInitializationTests.box("esds", Data(repeating: 0, count: 4) + cookie),
+            let bytes = CompressedAudioMP4BoxBuilder.initialization(entry: "mp4a",
+                children: CompressedAudioMP4BoxBuilder.box("esds", Data(repeating: 0, count: 4) + cookie),
                 timescale: 44_100)
             XCTAssertEqual(try SourceAACInitializationEvidence.validate(bytes,
                 configuration: configuration).timescale, 44_100)
             let other = try AudioSpecificConfig.parse(Data([0x11, 0x90])).coreAudioMagicCookie
             XCTAssertThrowsError(try SourceAACInitializationEvidence.validate(
-                CompressedAudioInitializationTests.initialization(entry: "mp4a",
-                    children: CompressedAudioInitializationTests.box("esds", Data(repeating: 0, count: 4) + other)),
+                CompressedAudioMP4BoxBuilder.initialization(entry: "mp4a",
+                    children: CompressedAudioMP4BoxBuilder.box("esds", Data(repeating: 0, count: 4) + other)),
                 configuration: configuration)) { error in
                 XCTAssertEqual(error as? CompressedAudioInitializationRejection, .invalidConfiguration)
             }
@@ -175,8 +175,8 @@ final class AACPassthroughTests: XCTestCase {
         let unit = try Self.unit(timeline.consume(.packet(Self.packet(Data([0x21])))))
         let configuration = try SourceAACWriterConfiguration(first: unit, source: Self.facts(), binding: Self.binding())
         let cookie = try AudioSpecificConfig.parse(Data([0x11, 0x90])).coreAudioMagicCookie
-        let initialization = CompressedAudioInitializationTests.initialization(entry: "mp4a",
-            children: CompressedAudioInitializationTests.box("esds", Data(repeating: 0, count: 4) + cookie))
+        let initialization = CompressedAudioMP4BoxBuilder.initialization(entry: "mp4a",
+            children: CompressedAudioMP4BoxBuilder.box("esds", Data(repeating: 0, count: 4) + cookie))
         for count in [255, 256, 259, 282, 319, 320] {
             let ledger = HLSDeliveryApplicationChargeLedger()
             var inspection: SourceAACFragmentInspection? = try FMP4CompressedAudioInspection.sourceAACFragment(
@@ -198,8 +198,8 @@ final class AACPassthroughTests: XCTestCase {
     }
 
     private static func fragment(sampleCount: Int) -> Data {
-        func u32(_ value: UInt32) -> Data { CompressedAudioInitializationTests.u32(value) }
-        func box(_ type: String, _ data: Data) -> Data { CompressedAudioInitializationTests.box(type, data) }
+        func u32(_ value: UInt32) -> Data { CompressedAudioMP4BoxBuilder.u32(value) }
+        func box(_ type: String, _ data: Data) -> Data { CompressedAudioMP4BoxBuilder.box(type, data) }
         let header = box("tfhd", u32(0x020018) + u32(1) + u32(1_024) + u32(1))
         let decode = box("tfdt", u32(0x01000000) + u32(0) + u32(0))
         let sequence = box("mfhd", u32(0) + u32(1))

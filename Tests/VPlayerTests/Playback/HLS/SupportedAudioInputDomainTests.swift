@@ -237,13 +237,13 @@ final class SupportedAudioInputDomainTests: XCTestCase {
     }
 
     private func makeExplicitAACLCASC(sampleRate: Int32) -> Data {
-        var writer = TestBitWriter()
+        var writer = BitstreamTestWriter()
         writer.write(2, bitCount: 5)
         writer.write(15, bitCount: 4)
         writer.write(UInt32(sampleRate), bitCount: 24)
         writer.write(2, bitCount: 4)
         writer.write(0, bitCount: 3)
-        return writer.data
+        return writer.byteAlignedData
     }
 
     private func makeAACLCASC(rateIndex: Int) -> Data {
@@ -301,18 +301,4 @@ final class SupportedAudioInputDomainTests: XCTestCase {
         return result
     }
 
-}
-
-private struct TestBitWriter {
-    private(set) var data = Data()
-    private var bitOffset = 0
-
-    mutating func write(_ value: UInt32, bitCount: Int) {
-        for shift in stride(from: bitCount - 1, through: 0, by: -1) {
-            if bitOffset % 8 == 0 { data.append(0) }
-            let bit = UInt8((value >> UInt32(shift)) & 1)
-            data[data.index(before: data.endIndex)] |= bit << UInt8(7 - bitOffset % 8)
-            bitOffset += 1
-        }
-    }
 }

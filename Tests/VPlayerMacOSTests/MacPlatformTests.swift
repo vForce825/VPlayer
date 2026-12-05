@@ -13,43 +13,249 @@ import XCTest
 
 @MainActor
 final class MacPlatformTests: XCTestCase {
-    func testKeyboardFocusKeepsSidebarOpenAfterPointerLeaves() async throws {
-        let overlay = MacPlayerOverlayState(delay: .milliseconds(20))
-        overlay.interact(paused: false, revealSidebar: true)
-        overlay.sidebarHasFocus = true
-        overlay.holdsSidebarOpen = false
-        try await Task.sleep(for: .milliseconds(60))
-        XCTAssertTrue(overlay.sidebarVisible)
-        overlay.sidebarHasFocus = false
-        overlay.scheduleAutoHide(paused: false)
-        try await Task.sleep(for: .milliseconds(60))
-        XCTAssertFalse(overlay.sidebarVisible)
-    }
-
     func testMacUsesDurableApplicationSupportStorage() throws {
         let root = try VPlayerModelContainer.persistentStoreRootURL()
         XCTAssertTrue(root.path.contains("Application Support"))
         XCTAssertEqual(VPlayerCore.deploymentTarget, "macOS 27.0")
     }
-    func testMacDefaultAudioRouteIsFiniteAndUsesActualDeviceIdentity() {
+
+    func testMacDefaultAudioRouteIsFiniteAndMapsAllTransportPortNames() {
         let route = MacAudioRouteSnapshot()
         XCTAssertTrue(route.outputLatency.isFinite)
         XCTAssertTrue(route.ioBufferDuration.isFinite)
         XCTAssertGreaterThanOrEqual(route.outputLatency, 0)
         XCTAssertGreaterThanOrEqual(route.ioBufferDuration, 0)
-        if route.endpointCount == 1 { XCTAssertFalse(route.endpoint(at: 0).uid.length == 0) }
-        XCTAssertEqual(MacAudioDeviceProperties.portName(transport: kAudioDeviceTransportTypeHDMI), PlaybackAudioPortNames.HDMI)
-        XCTAssertEqual(MacAudioDeviceProperties.portName(transport: kAudioDeviceTransportTypeAirPlay), PlaybackAudioPortNames.airPlay)
+        if route.endpointCount == 1 {
+            XCTAssertFalse(route.endpoint(at: 0).uid.length == 0)
+        }
+        let outOfRange = route.endpoint(at: 99)
+        XCTAssertEqual(outOfRange.uid, "")
+        XCTAssertEqual(outOfRange.portType, "")
+
+        XCTAssertEqual(
+            MacAudioDeviceProperties.portName(transport: kAudioDeviceTransportTypeBuiltIn),
+            PlaybackAudioPortNames.builtInSpeaker
+        )
+        XCTAssertEqual(
+            MacAudioDeviceProperties.portName(transport: kAudioDeviceTransportTypeHDMI),
+            PlaybackAudioPortNames.HDMI
+        )
+        XCTAssertEqual(
+            MacAudioDeviceProperties.portName(transport: kAudioDeviceTransportTypeDisplayPort),
+            PlaybackAudioPortNames.HDMI
+        )
+        XCTAssertEqual(
+            MacAudioDeviceProperties.portName(transport: kAudioDeviceTransportTypeBluetooth),
+            PlaybackAudioPortNames.bluetoothA2DP
+        )
+        XCTAssertEqual(
+            MacAudioDeviceProperties.portName(transport: kAudioDeviceTransportTypeBluetoothLE),
+            PlaybackAudioPortNames.bluetoothLE
+        )
+        XCTAssertEqual(
+            MacAudioDeviceProperties.portName(transport: kAudioDeviceTransportTypeAirPlay),
+            PlaybackAudioPortNames.airPlay
+        )
+        XCTAssertEqual(
+            MacAudioDeviceProperties.portName(transport: kAudioDeviceTransportTypeUSB),
+            "MacAudioOutput"
+        )
     }
-    func testMacDeviceListenersFitExistingRouteAndGlobalAllocationCaps() {
-        XCTAssertGreaterThan(PlaybackRuntimeAllocationReservations.route.notificationObserver, 1_024)
-        XCTAssertLessThanOrEqual(PlaybackRuntimeAllocationReservations.route.total, PlaybackRuntimeAllocationReservations.routeHardCap)
-        XCTAssertLessThanOrEqual(PlaybackRuntimeAllocationReservations.globalReachablePeak, PlaybackRuntimeAllocationReservations.globalHardCap)
+
+    func testMacPlaybackAudioSessionSDKActivatesDeactivatesAndFillsRandomBytes() async throws {
+        let sdk = MacPlaybackAudioSessionSDK()
+        try sdk.setPlaybackCategory(policy: .default)
+        try sdk.setSupportsMultichannelContent()
+        let activated = try await sdk.activate()
+        let deactivated = try await sdk.deactivate()
+        XCTAssertTrue(activated)
+        XCTAssertTrue(deactivated)
+        XCTAssertGreaterThanOrEqual(sdk.currentRoute().outputLatency, 0)
+
+        var bytes = [UInt8](repeating: 0, count: 32)
+        let filled = bytes.withUnsafeMutableBytes { sdk.fillRandomBytes($0) }
+        XCTAssertTrue(filled)
+        XCTAssertTrue(bytes.contains { $0 != 0 })
+        XCTAssertFalse(sdk.fillRandomBytes(UnsafeMutableRawBufferPointer(start: nil, count: 0)))
+
+        let observer = MacAudioDeviceObserver { _ in }
+        observer.stop()
+        observer.stop()
+        observer.debugDrainQueue()
     }
+
+    func testMacAudioDeviceObserverInitAndStopAreNonBlockingSuppressLateCallbacksAndReleaseImmediately() {
+        final class CounterBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var callbacks = 0
+            private var removes = 0
+            private var hints: [Bool] = []
+            func recordCallback(_ hint: Bool) {
+                lock.withLock {
+                    callbacks += 1
+                    hints.append(hint)
+                }
+            }
+            func recordRemove() { lock.withLock { removes += 1 } }
+            var callbackCount: Int { lock.withLock { callbacks } }
+            var removeCount: Int { lock.withLock { removes } }
+            var deliveredHints: [Bool] { lock.withLock { hints } }
+        }
+
+        let bindEntered = DispatchSemaphore(value: 0)
+        let releaseBind = DispatchSemaphore(value: 0)
+        let removeCalled = DispatchSemaphore(value: 0)
+        let stalledBox = CounterBox()
+
+        let hooks = MacAudioDeviceObserver.DebugHooks(
+            onBind: {
+                bindEntered.signal()
+                _ = releaseBind.wait(timeout: .now() + 5)
+            },
+            onRemove: {
+                stalledBox.recordRemove()
+                removeCalled.signal()
+            }
+        )
+
+        weak var weakObserver: MacAudioDeviceObserver?
+        autoreleasepool {
+            // init 必须立即返回，即使底层 CoreAudio 绑定在后台串行队列上阻塞。
+            let observer = MacAudioDeviceObserver(changed: { hint in
+                stalledBox.recordCallback(hint)
+            }, debugHooks: hooks)
+            weakObserver = observer
+            XCTAssertEqual(bindEntered.wait(timeout: .now() + 2), .success,
+                "后台异步 bind 应在独立音频监听队列上启动")
+            // stop() 在 bind 仍阻塞时也必须立即返回，不阻塞调用方或控制执行器。
+            observer.stop()
+            observer.stop()
+        }
+        XCTAssertNil(weakObserver, "stop 后外部引用释放时 MacAudioDeviceObserver 必须立即可回收")
+
+        releaseBind.signal()
+        XCTAssertEqual(removeCalled.wait(timeout: .now() + 2), .success,
+            "bind 返回后发现已 stop 必须清理监听")
+        XCTAssertEqual(stalledBox.removeCount, 1,
+            "重复 stop 与 bind 收尾不得重复移除监听")
+        XCTAssertEqual(stalledBox.callbackCount, 0)
+
+        // 验证正常回调在 stop 前生效、stop 后立即被抑制且不保留旧闭包。
+        let liveBox = CounterBox()
+        let liveObserver = MacAudioDeviceObserver(changed: { hint in
+            liveBox.recordCallback(hint)
+        }, debugHooks: .init())
+        liveObserver.debugDrainQueue()
+        liveObserver.debugDeliverPropertyChange(
+            selector: kAudioDevicePropertyDeviceIsAlive,
+            currentDefaultOutput: 42
+        )
+        XCTAssertEqual(liveBox.deliveredHints, [true])
+
+        liveObserver.stop()
+        liveObserver.debugDeliverPropertyChange(
+            selector: kAudioDevicePropertyDeviceIsAlive,
+            currentDefaultOutput: 42
+        )
+        XCTAssertEqual(liveBox.deliveredHints, [true],
+            "stop 返回后的迟到属性回调必须立即丢弃")
+    }
+
+    func testMacRouteAllocationReservationStaysWithinFourKiBCapAndGlobalCap() {
+        PlaybackRuntimeAllocationReservations.validateRouteAndGlobalCaps()
+        XCTAssertLessThanOrEqual(
+            PlaybackRuntimeAllocationReservations.route.total,
+            PlaybackRuntimeAllocationReservations.routeHardCap
+        )
+        XCTAssertLessThanOrEqual(
+            PlaybackRuntimeAllocationReservations.globalReachablePeak,
+            PlaybackRuntimeAllocationReservations.globalHardCap
+        )
+    }
+
+    func testMacAudioDeviceObserverIgnoresUnrelatedDevicesAndScopesTopologyHints() {
+        let active: AudioObjectID = 42
+        let replacement: AudioObjectID = 99
+
+        // Unrelated audio device add/remove (mic, webcam, Continuity Camera) when
+        // default output is unchanged must be ignored to prevent spurious dropouts.
+        XCTAssertEqual(
+            MacAudioDeviceObserver.changeDecision(
+                for: kAudioHardwarePropertyDevices,
+                observedDevice: active,
+                currentDefaultOutput: active
+            ),
+            .ignore
+        )
+        XCTAssertEqual(
+            MacAudioDeviceObserver.changeDecision(
+                for: kAudioHardwarePropertyDefaultOutputDevice,
+                observedDevice: active,
+                currentDefaultOutput: active
+            ),
+            .ignore
+        )
+
+        // Default output switch must rebind and signal topology change.
+        XCTAssertEqual(
+            MacAudioDeviceObserver.changeDecision(
+                for: kAudioHardwarePropertyDevices,
+                observedDevice: active,
+                currentDefaultOutput: replacement
+            ),
+            .notify(rebind: true, topologyChangeHint: true)
+        )
+        XCTAssertEqual(
+            MacAudioDeviceObserver.changeDecision(
+                for: kAudioHardwarePropertyDefaultOutputDevice,
+                observedDevice: active,
+                currentDefaultOutput: replacement
+            ),
+            .notify(rebind: true, topologyChangeHint: true)
+        )
+
+        // Timing/sample-rate changes on the same active output do not set topologyChangeHint.
+        XCTAssertEqual(
+            MacAudioDeviceObserver.changeDecision(
+                for: kAudioDevicePropertyLatency,
+                observedDevice: active,
+                currentDefaultOutput: active
+            ),
+            .notify(rebind: false, topologyChangeHint: false)
+        )
+        XCTAssertEqual(
+            MacAudioDeviceObserver.changeDecision(
+                for: kAudioDevicePropertyBufferFrameSize,
+                observedDevice: active,
+                currentDefaultOutput: active
+            ),
+            .notify(rebind: false, topologyChangeHint: false)
+        )
+
+        // Stream configuration or device-alive loss on active device signals topology change.
+        XCTAssertEqual(
+            MacAudioDeviceObserver.changeDecision(
+                for: kAudioDevicePropertyDeviceIsAlive,
+                observedDevice: active,
+                currentDefaultOutput: active
+            ),
+            .notify(rebind: false, topologyChangeHint: true)
+        )
+        XCTAssertEqual(
+            MacAudioDeviceObserver.changeDecision(
+                for: kAudioDevicePropertyStreamConfiguration,
+                observedDevice: active,
+                currentDefaultOutput: active
+            ),
+            .notify(rebind: false, topologyChangeHint: true)
+        )
+    }
+
     func testSystemAirPlayAudioDeviceKeepsMacSampleBufferOutput() throws {
         XCTAssertEqual(try PlaybackBackendSelection.select(ports: [.airPlay], actualPolicy: .default), .sampleBuffer)
         XCTAssertNil(try PlaybackBackendSelection.select(ports: [], actualPolicy: .default))
     }
+
     func testNativeSurfaceMountingMovesOneOwnedViewBetweenHosts() {
         #if !VPLAYER_MACOS_HEADLESS_TESTS
         _ = NSApplication.shared
@@ -74,101 +280,8 @@ final class MacPlatformTests: XCTestCase {
         window.orderOut(nil)
         #endif
     }
-    func testOverlayAutoHidesAndMouseActivityRestoresEnabledInformation() async throws {
-        let overlay = MacPlayerOverlayState(delay: .milliseconds(30))
-        XCTAssertFalse(overlay.sidebarVisible)
-        overlay.interact(paused: false, revealSidebar: true)
-        XCTAssertTrue(overlay.sidebarVisible)
-        try await Task.sleep(for: .milliseconds(90))
-        XCTAssertFalse(overlay.controlsVisible)
-        XCTAssertFalse(overlay.informationVisible)
-        XCTAssertFalse(overlay.sidebarVisible)
-        overlay.interact(paused: false)
-        XCTAssertTrue(overlay.controlsVisible)
-        XCTAssertTrue(overlay.informationVisible)
-        XCTAssertFalse(overlay.sidebarVisible)
-        overlay.toggleSidebar(paused: false)
-        XCTAssertTrue(overlay.sidebarVisible)
-        overlay.cancel()
-    }
-    func testManualInformationDismissalSurvivesMouseMovementAndCanBeReopened() {
-        let overlay = MacPlayerOverlayState()
-        overlay.toggleInformation(paused: false)
-        overlay.interact(paused: false)
-        XCTAssertFalse(overlay.informationVisible)
-        overlay.toggleInformation(paused: false)
-        XCTAssertTrue(overlay.informationVisible)
-        overlay.cancel()
-    }
-    func testPauseAndControlHoverPreventAutomaticDismissal() async throws {
-        let overlay = MacPlayerOverlayState(delay: .milliseconds(30))
-        overlay.interact(paused: true)
-        try await Task.sleep(for: .milliseconds(60))
-        XCTAssertTrue(overlay.controlsVisible)
-        overlay.holdsControlsOpen = true
-        overlay.interact(paused: false)
-        try await Task.sleep(for: .milliseconds(60))
-        XCTAssertTrue(overlay.controlsVisible)
-        overlay.holdsControlsOpen = false
-        overlay.holdsSidebarOpen = true
-        overlay.interact(paused: false, revealSidebar: true)
-        try await Task.sleep(for: .milliseconds(60))
-        XCTAssertTrue(overlay.sidebarVisible)
-        overlay.cancel()
-    }
 
-    func testPointerMovementReusesSingleAutoHideTaskWithoutThrashing() async throws {
-        let overlay = MacPlayerOverlayState(delay: .milliseconds(50))
-        overlay.interact(paused: false)
-        XCTAssertEqual(overlay.hideTaskCreationCountForTesting, 1)
-        for step in 1...15 {
-            overlay.pointerMoved(to: CGPoint(x: Double(step * 4), y: 20), paused: false)
-            try await Task.sleep(for: .milliseconds(5))
-        }
-        XCTAssertEqual(overlay.hideTaskCreationCountForTesting, 1)
-        XCTAssertTrue(overlay.controlsVisible)
-        try await Task.sleep(for: .milliseconds(100))
-        XCTAssertFalse(overlay.controlsVisible)
-        XCTAssertFalse(overlay.informationVisible)
-    }
-
-    func testClosingSidebarWhileHoveringClearsHoldAndAllowsAutoHide() async throws {
-        let overlay = MacPlayerOverlayState(delay: .milliseconds(30))
-        overlay.toggleSidebar(paused: false)
-        XCTAssertTrue(overlay.sidebarVisible)
-        overlay.holdsSidebarOpen = true
-        overlay.toggleSidebar(paused: false)
-        XCTAssertFalse(overlay.sidebarVisible)
-        XCTAssertFalse(overlay.holdsSidebarOpen)
-        try await Task.sleep(for: .milliseconds(90))
-        XCTAssertFalse(overlay.controlsVisible)
-    }
-
-    func testHasVisibleOverlayReflectsHiddenState() {
-        let overlay = MacPlayerOverlayState()
-        XCTAssertTrue(overlay.hasVisibleOverlay)
-        overlay.hide(pointerLocation: CGPoint(x: 10, y: 10))
-        XCTAssertFalse(overlay.hasVisibleOverlay)
-    }
-
-    func testOverlayCarryOverPreservesInformationAndSidebarPreferences() {
-        let source = MacPlayerOverlayState()
-        source.toggleInformation(paused: false)
-        source.toggleSidebar(paused: false)
-        source.holdsSidebarOpen = true
-        let snapshot = source.snapshotForChannelSwitch()
-        source.cancel()
-
-        let destination = MacPlayerOverlayState()
-        destination.applyChannelSwitchCarryOver(snapshot, paused: false)
-        XCTAssertFalse(destination.informationEnabled)
-        XCTAssertFalse(destination.informationVisible)
-        XCTAssertTrue(destination.sidebarVisible)
-        XCTAssertTrue(destination.holdsSidebarOpen)
-        destination.cancel()
-    }
-
-    func testSidebarPreferencesDefersPersistenceUntilCommitAndGuardsClampedNoOp() throws {
+    func testSidebarPreferencesDefersPersistenceUntilCommitAndClampsNonFiniteOrCorruptValues() throws {
         let suiteName = "com.vplayer.tests.sidebar.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
@@ -183,10 +296,27 @@ final class MacPlatformTests: XCTestCase {
         XCTAssertEqual(preferences.width, 360)
         preferences.resize(to: 600)
         XCTAssertEqual(preferences.width, 360)
+        preferences.resize(to: 100)
+        XCTAssertEqual(preferences.width, 220)
+        preferences.resize(to: .nan)
+        XCTAssertEqual(preferences.width, MacSidebarPreferences.defaultWidth)
+        preferences.resize(to: .infinity)
+        XCTAssertEqual(preferences.width, MacSidebarPreferences.defaultWidth)
+        preferences.resize(to: -.infinity)
+        XCTAssertEqual(preferences.width, MacSidebarPreferences.defaultWidth)
         XCTAssertNil(defaults.object(forKey: MacSidebarPreferences.widthKey))
 
+        preferences.resize(to: 360)
         preferences.commitWidth()
         XCTAssertEqual(defaults.double(forKey: MacSidebarPreferences.widthKey), 360)
+
+        // Corrupt non-Double or out-of-range stored values clamp/fallback safely on init.
+        defaults.set("corrupt-width", forKey: MacSidebarPreferences.widthKey)
+        XCTAssertEqual(MacSidebarPreferences(defaults: defaults).width, MacSidebarPreferences.defaultWidth)
+        defaults.set(50.0, forKey: MacSidebarPreferences.widthKey)
+        XCTAssertEqual(MacSidebarPreferences(defaults: defaults).width, 220)
+        defaults.set(999.0, forKey: MacSidebarPreferences.widthKey)
+        XCTAssertEqual(MacSidebarPreferences(defaults: defaults).width, 360)
     }
 
     func testPlayerKeyShortcutResolutionRespectsTextEditingAndEscapeOverride() {

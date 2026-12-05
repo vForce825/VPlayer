@@ -53,8 +53,14 @@ final class HLSProxySession: @unchecked Sendable {
     private let transport: any HLSResourceTransport
     private let validator: (@Sendable (URL, HLSManifestGraph.Document) async throws -> Void)?
     private let failure: @Sendable (HLSSourceError) -> Void
+    private enum ListenerLifecycle {
+        case idle
+        case active
+        case cancelled
+    }
     private var connections: [UUID: HLSProxyConnection] = [:]
-    private var closing = false, listenerCancelled = false, manifestInFlight = false
+    private var closing = false, manifestInFlight = false
+    private var listenerLifecycle: ListenerLifecycle = .idle
     private var port: UInt16 = 0
     private var startup: CheckedContinuation<Void, any Error>?
     private var listenerStopped: CheckedContinuation<Void, Never>?
@@ -94,28 +100,78 @@ final class HLSProxySession: @unchecked Sendable {
         try await withTaskCancellationHandler {
             try Task.checkCancellation()
             try await withCheckedThrowingContinuation { continuation in
-                lock.withLock { startup = continuation }
-                listener.newConnectionHandler = { [weak self] in self?.accept($0) }
-                listener.stateUpdateHandler = { [weak self] in self?.listenerState($0) }
-                listener.start(queue: queue)
+                let started = lock.withLock { () -> Bool in
+                    guard !closing, listenerLifecycle == .idle, !Task.isCancelled else {
+                        return false
+                    }
+                    listenerLifecycle = .active
+                    startup = continuation
+                    listener.newConnectionHandler = { [weak self] in self?.accept($0) }
+                    listener.stateUpdateHandler = { [weak self] in self?.listenerState($0) }
+                    listener.start(queue: queue)
+                    return true
+                }
+                if !started {
+                    continuation.resume(throwing: CancellationError())
+                }
             }
             try Task.checkCancellation()
-        } onCancel: { self.listener.cancel() }
+        } onCancel: {
+            self.cancelListener()
+        }
+    }
+    private func cancelListener() {
+        let action = lock.withLock { () -> (cancelNative: Bool, startup: CheckedContinuation<Void, any Error>?, stopped: CheckedContinuation<Void, Never>?) in
+            switch listenerLifecycle {
+            case .idle:
+                // Never started: NWListener never delivers `.cancelled` before `start(queue:)`,
+                // so transition directly to `.cancelled` to prevent `retire()` from hanging.
+                listenerLifecycle = .cancelled
+                let pendingStartup = startup
+                let pendingStopped = listenerStopped
+                startup = nil
+                listenerStopped = nil
+                return (true, pendingStartup, pendingStopped)
+            case .active:
+                return (true, nil, nil)
+            case .cancelled:
+                return (false, nil, nil)
+            }
+        }
+        if action.cancelNative {
+            listener.cancel()
+        }
+        action.startup?.resume(throwing: CancellationError())
+        action.stopped?.resume()
     }
     private func listenerState(_ state: NWListener.State) {
         switch state {
         case .ready:
-            let pending = lock.withLock { () -> CheckedContinuation<Void, any Error>? in
-                guard !closing, let port = listener.port else { return nil }
-                self.port = port.rawValue; defer { startup = nil }; return startup
+            enum ReadyOutcome {
+                case resume(CheckedContinuation<Void, any Error>?)
+                case fail(CheckedContinuation<Void, any Error>?)
+                case ignore
             }
-            pending?.resume()
+            let outcome = lock.withLock { () -> ReadyOutcome in
+                guard !closing else { return .ignore }
+                guard let port = listener.port else {
+                    let pending = startup; startup = nil; return .fail(pending)
+                }
+                self.port = port.rawValue
+                let pending = startup; startup = nil
+                return .resume(pending)
+            }
+            switch outcome {
+            case .resume(let pending): pending?.resume()
+            case .fail(let pending): pending?.resume(throwing: HLSSourceError.network); cancelListener()
+            case .ignore: break
+            }
         case .failed:
             let pending = lock.withLock { () -> CheckedContinuation<Void, any Error>? in defer { startup = nil }; return startup }
-            pending?.resume(throwing: HLSSourceError.network); listener.cancel()
+            pending?.resume(throwing: HLSSourceError.network); cancelListener()
         case .cancelled:
             let pending = lock.withLock { () -> (CheckedContinuation<Void, any Error>?, CheckedContinuation<Void, Never>?) in
-                listenerCancelled = true; defer { startup = nil; listenerStopped = nil }; return (startup, listenerStopped)
+                listenerLifecycle = .cancelled; defer { startup = nil; listenerStopped = nil }; return (startup, listenerStopped)
             }
             pending.0?.resume(throwing: CancellationError()); pending.1?.resume()
         default: break
@@ -222,13 +278,13 @@ final class HLSProxySession: @unchecked Sendable {
             closing = true; authority?.retire(); registry.retire()
             let current = Array(connections.values)
             let task = Task { [self] in
-                listener.cancel()
+                cancelListener()
                 for worker in current { worker.cancel() }
                 for worker in current { await worker.joinWork() }
                 await upstreamSession.invalidate()
                 await withCheckedContinuation { continuation in
                     let finished = lock.withLock { () -> Bool in
-                        if listenerCancelled { return true }; listenerStopped = continuation; return false
+                        if listenerLifecycle == .cancelled { return true }; listenerStopped = continuation; return false
                     }
                     if finished { continuation.resume() }
                 }

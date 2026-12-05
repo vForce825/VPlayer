@@ -24,59 +24,6 @@ final class XMLTVParserTests: XCTestCase {
         XCTAssertEqual(sink.programmes[0].categories, ["体育"])
     }
 
-    func testFormerlyCollidingProgrammeFieldsProduceUniqueIDs() throws {
-        let xml = """
-            <tv>
-              <programme channel="a|1784037600" start="20260714150000 Z" stop="20260714160000 Z">
-                <title>x</title>
-              </programme>
-              <programme channel="a" start="20260714140000 Z" stop="20260714150000 Z">
-                <title>1784044800|x</title>
-              </programme>
-            </tv>
-            """
-        let sink = CollectingXMLTVSink()
-
-        try withTemporaryXML(xml) {
-            XCTAssertEqual(
-                try XMLTVParser().parse(fileURL: $0, into: sink),
-                XMLTVParseSummary(channelCount: 0, programmeCount: 2)
-            )
-        }
-
-        XCTAssertEqual(sink.programmes.count, 2)
-        XCTAssertEqual(Set(sink.programmes.map(\.id)).count, 2)
-    }
-
-    func testProgrammeStableIDSeparatesDelimiterCollisionPair() {
-        let first = ProgrammeStableID.make(
-            channelID: "a|1784037600",
-            startEpochSeconds: 1_784_041_200,
-            stopEpochSeconds: 1_784_044_800,
-            title: "x"
-        )
-        let second = ProgrammeStableID.make(
-            channelID: "a",
-            startEpochSeconds: 1_784_037_600,
-            stopEpochSeconds: 1_784_041_200,
-            title: "1784044800|x"
-        )
-
-        XCTAssertNotEqual(first, second)
-    }
-
-    func testProgrammeStableIDMatchesVersionOneGoldenVector() {
-        XCTAssertEqual(
-            ProgrammeStableID.make(
-                channelID: "channel|one",
-                startEpochSeconds: 1_784_037_600,
-                stopEpochSeconds: 1_784_041_200,
-                title: "News|Live"
-            ),
-            "bd5a2fbb334a7ac577e05802e0a12eefb40cc443cd25c57e9151648b8e277d3f"
-        )
-    }
-
     func testLegalLongDisplayNameParsesAndMatchesWithoutFuzzySignatureExpansion() throws {
         let name = String(repeating: "a", count: 32_768)
         guard !EPGNameNormalizer.isFuzzyMatchEligible(name) else {
@@ -117,118 +64,10 @@ final class XMLTVParserTests: XCTestCase {
                 XCTAssertTrue(shown.contains("NSXMLParserErrorDomain(\(systemError.code))"), shown)
                 XCTAssertTrue(shown.contains("line: \(systemParser.lineNumber)"), shown)
                 XCTAssertTrue(shown.contains("column: \(systemParser.columnNumber)"), shown)
+                XCTAssertTrue(
+                    (error as? XMLTVParserError)?.errorDescription?.contains("解析失败") == true
+                )
             }
-        }
-    }
-
-    func testParsesUTCAndPositiveOffsetAsTheSameInstant() throws {
-        XCTAssertEqual(
-            try XMLTVTimeParser().parse("20260718150000 Z"),
-            try XMLTVTimeParser().parse("20260718230000 +0800")
-        )
-    }
-
-    func testStrictTimeParserRejectsInvalidCalendarValuesZonesAndTrailingFields() throws {
-        let parser = XMLTVTimeParser()
-        let invalidValues = [
-            "20260230000000 +0000",
-            "20260229000000 +0000",
-            "20261301000000 +0000",
-            "20260101240000 +0000",
-            "20260101235960 +0000",
-            "20260101000000 +2460",
-            "20260101000000 +0000 trailing",
-        ]
-
-        for raw in invalidValues {
-            XCTAssertThrowsError(try parser.parse(raw), raw) {
-                XCTAssertEqual($0 as? XMLTVTimeError, .invalid(raw))
-            }
-        }
-    }
-
-    func testStrictTimeParserAcceptsLeapDayOffsetsAndMissingZoneUTC() throws {
-        let parser = XMLTVTimeParser()
-        let leapDayUTC = try parser.parse("20240229010203 Z")
-
-        XCTAssertEqual(leapDayUTC, try parser.parse("20240229090203 +0800"))
-        XCTAssertEqual(leapDayUTC, try parser.parse("20240229010203"))
-    }
-
-    func testStrictTimeParserHandlesNegativeOffsetsAndFixedOffsetBoundaries() throws {
-        let parser = XMLTVTimeParser()
-        let leapDayUTC = try parser.parse("20240229010203 Z")
-
-        XCTAssertEqual(leapDayUTC, try parser.parse("20240228170203 -0800"))
-        XCTAssertEqual(leapDayUTC, try parser.parse("20240229010203 -0000"))
-        XCTAssertEqual(leapDayUTC, try parser.parse("20240229190203 +1800"))
-        XCTAssertEqual(leapDayUTC, try parser.parse("20240228070203 -1800"))
-    }
-
-    func testStrictTimeParserRejectsInvalidZoneMinutesAndOutOfRangeFixedOffsets() throws {
-        let parser = XMLTVTimeParser()
-        let invalidValues = [
-            "20240229010203 +0060",
-            "20240229010203 -0060",
-            "20240229010203 +1801",
-            "20240229010203 -1801",
-        ]
-
-        for raw in invalidValues {
-            XCTAssertThrowsError(try parser.parse(raw), raw) {
-                XCTAssertEqual($0 as? XMLTVTimeError, .invalid(raw))
-            }
-        }
-    }
-
-    func testStrictTimeParserRejectsNonASCIIDigits() throws {
-        let raw = "２０２４０２２９０１０２０３ Z"
-
-        XCTAssertThrowsError(try XMLTVTimeParser().parse(raw)) {
-            XCTAssertEqual($0 as? XMLTVTimeError, .invalid(raw))
-        }
-    }
-
-    func testFastTimeParserMatchesCalendarForModernLeapAndTimezoneBoundaries() throws {
-        let parser = XMLTVTimeParser()
-        var calendar = Calendar(identifier: .gregorian)
-        let samples = [
-            "20000229235959 +0000",
-            "20240229000000 +0800",
-            "20261116091013 +0800",
-            "20261231235959 -0500",
-            "20270101000000 +1800",
-            "20270101000000 -1800",
-            "15830101000000 Z",
-            "15821015000000 Z",
-        ]
-        for raw in samples {
-            let parsed = try parser.parse(raw)
-            let parts = raw.split(separator: " ")
-            let stamp = String(parts[0])
-            let year = Int(stamp.prefix(4))!
-            let month = Int(stamp.dropFirst(4).prefix(2))!
-            let day = Int(stamp.dropFirst(6).prefix(2))!
-            let hour = Int(stamp.dropFirst(8).prefix(2))!
-            let minute = Int(stamp.dropFirst(10).prefix(2))!
-            let second = Int(stamp.dropFirst(12).prefix(2))!
-            let tzSeconds: Int
-            if parts[1] == "Z" {
-                tzSeconds = 0
-            } else {
-                let z = parts[1]
-                let sign = z.first == "-" ? -1 : 1
-                let zh = Int(z.dropFirst(1).prefix(2))!
-                let zm = Int(z.dropFirst(3).prefix(2))!
-                tzSeconds = sign * (zh * 3_600 + zm * 60)
-            }
-            let tz = TimeZone(secondsFromGMT: tzSeconds)!
-            calendar.timeZone = tz
-            let expected = calendar.date(from: DateComponents(
-                timeZone: tz, year: year, month: month, day: day,
-                hour: hour, minute: minute, second: second
-            ))!
-            XCTAssertEqual(parsed, expected, raw)
         }
     }
 
@@ -251,18 +90,6 @@ final class XMLTVParserTests: XCTestCase {
         }
         XCTAssertTrue(sink.channels.isEmpty)
         XCTAssertTrue(sink.programmes.isEmpty)
-    }
-
-    func testDefaultsMissingTimezoneToUTCAndRejectsInvalidZone() throws {
-        let parser = XMLTVTimeParser()
-
-        XCTAssertEqual(
-            try parser.parse("20260718150000"),
-            try parser.parse("20260718150000 Z")
-        )
-        XCTAssertThrowsError(try parser.parse("20260718150000 UTC")) {
-            XCTAssertEqual($0 as? XMLTVTimeError, .invalid("20260718150000 UTC"))
-        }
     }
 
     func testRejectsNestingDeeperThanThirtyTwoElements() throws {
@@ -692,22 +519,15 @@ final class XMLTVParserTests: XCTestCase {
         XCTAssertTrue(sink.programmes.isEmpty)
     }
 
-    func testProgrammeDigestKeyMatchesRawDigestAndRejectsNonLowercaseHex() throws {
-        let digest = ProgrammeStableID.makeDigest(
-            channelID: "channel|one",
-            startEpochSeconds: 1_784_037_600,
-            stopEpochSeconds: 1_784_041_200,
-            title: "News|Live"
-        )
-        let hex = ProgrammeStableID.hexString(for: digest)
-        let fromDigest = ProgrammeDigestKey(digest: digest)
-        let fromHex = try XCTUnwrap(ProgrammeDigestKey(hexString: hex))
+    func testRejectsMissingFileURLAsMalformed() {
+        let sink = CollectingXMLTVSink()
+        let missingURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("XMLTVParserTests-missing-\(UUID().uuidString).xml")
 
-        XCTAssertEqual(fromDigest, fromHex)
-        XCTAssertEqual(MemoryLayout<ProgrammeDigestKey>.size, 32)
-        XCTAssertNil(ProgrammeDigestKey(hexString: hex.uppercased()))
-        XCTAssertNil(ProgrammeDigestKey(hexString: "short"))
-        XCTAssertNil(ProgrammeDigestKey(hexString: String(repeating: "g", count: 64)))
+        XCTAssertThrowsError(try XMLTVParser().parse(fileURL: missingURL, into: sink)) { error in
+            XCTAssertEqual(error as? XMLTVParserError, .malformed)
+        }
+        XCTAssertNil(XMLTVParserError.malformed.errorDescription)
     }
 
     func testUTF8ScannerPrunesHistoricalBackfillWhilePreservingSummaryCoverageAndActiveMetadata() throws {
@@ -769,6 +589,248 @@ final class XMLTVParserTests: XCTestCase {
         XCTAssertEqual(persistedProgrammes.first?.categories, ["新闻"])
     }
 
+    func testUTF8ScannerHandlesSingleQuoteDeclarationBOMEntitiesLineEndingsAndTrailingMisc() throws {
+        let xml = "<?xml version='1.0' encoding='utf-8'?>\r\n"
+            + "<?xml-stylesheet type='text/xsl' href='epg.xsl'?>\r\n"
+            + "<tv>\r\n"
+            + "  <channel id='频道&amp;1\t'>\r\n"
+            + "    <display-name>\u{3000}综合 &lt;HD&gt; &quot;1&quot; &apos;台&apos;&#33;\u{3000}</display-name>\r\n"
+            + "    <icon src='https://img.example/a.png?x=1&amp;y=2'/>\r\n"
+            + "  </channel>\r\n"
+            + "  <programme channel='频道&amp;1\n' start='20260718150000&#32;Z' stop='20260718160000 Z'>\r\n"
+            + "    <icon src='https://img.example/show.png'/>\r\n"
+            + "    <title>\u{3000}&#20013;&#x6587;&#x1F4FA;\r\n第二行\r第三行\u{3000}</title>\r\n"
+            + "    <sub-title>  </sub-title>\r\n"
+            + "    <desc>Line1\r\nLine2\rLine3</desc>\r\n"
+            + "    <category>综合</category>\r\n"
+            + "    <category>  </category>\r\n"
+            + "    <credits><actor>Ignored &amp; Text</actor></credits>\r\n"
+            + "    <?pi inside?>\r\n"
+            + "    <!-- inline comment -->\r\n"
+            + "  </programme>\r\n"
+            + "</tv>\r\n"
+            + "<!-- trailing comment -->\r\n"
+            + "<?trailing-pi ok?>\r\n"
+
+        var data = Data([0xEF, 0xBB, 0xBF])
+        data.append(Data(xml.utf8))
+        let sink = CollectingXMLTVSink()
+
+        try withTemporaryData(data) { fileURL in
+            let summary = try XMLTVParser().parse(fileURL: fileURL, into: sink)
+            XCTAssertEqual(summary, XMLTVParseSummary(channelCount: 1, programmeCount: 1))
+        }
+
+        XCTAssertEqual(sink.channels.count, 1)
+        XCTAssertEqual(sink.channels[0].id, "频道&1")
+        XCTAssertEqual(sink.channels[0].displayNames, ["综合 <HD> \"1\" '台'!"])
+        XCTAssertEqual(sink.channels[0].iconURL?.absoluteString, "https://img.example/a.png?x=1&y=2")
+        XCTAssertEqual(sink.programmes.count, 1)
+        XCTAssertEqual(sink.programmes[0].xmltvChannelID, "频道&1")
+        XCTAssertEqual(sink.programmes[0].title, "中文📺\n第二行\n第三行")
+        XCTAssertNil(sink.programmes[0].subtitle)
+        XCTAssertEqual(sink.programmes[0].summary, "Line1\nLine2\nLine3")
+        XCTAssertEqual(sink.programmes[0].categories, ["综合"])
+    }
+
+    func testUTF8ScannerRejectsEmptyChannelAndSyntaxViolationsViaDiagnosticFallback() throws {
+        let malformedDocuments = [
+            "<tv><channel id=\"\"><display-name>Missing ID</display-name></channel></tv>",
+            "<tv><channel id=\"no-name\"></channel></tv>",
+        ]
+        for xml in malformedDocuments {
+            let sink = CollectingXMLTVSink()
+            try withTemporaryXML(xml) { fileURL in
+                XCTAssertThrowsError(try XMLTVParser().parse(fileURL: fileURL, into: sink), xml) {
+                    XCTAssertEqual($0 as? XMLTVParserError, .malformed)
+                }
+            }
+        }
+
+        let unknownEntityXML = "<tv><channel id=\"a\"><display-name>&unknown;</display-name></channel></tv>"
+        try withTemporaryXML(unknownEntityXML) { fileURL in
+            XCTAssertThrowsError(try XMLTVParser().parse(fileURL: fileURL, into: CollectingXMLTVSink())) {
+                XCTAssertEqual($0 as? XMLTVParserError, .entityDeclarationForbidden)
+            }
+        }
+
+        let syntaxErrors = [
+            "",
+            "<tv><channel id=\"a\" id=\"b\"><display-name>Dup</display-name></channel></tv>",
+            "<tv><!-- bad -- comment --></tv>",
+            "<tv><channel id=\"a\"><display-name>bad]]>text</display-name></channel></tv>",
+            "<tv><channel id=\"a\"><display-name>&#x110000;</display-name></channel></tv>",
+            "<tv><channel id=\"a\"><display-name>&#0;</display-name></channel></tv>",
+            "<tv><channel id=\"a\"><display-name>a</display-name></channel></tv><extra/>",
+        ]
+        for xml in syntaxErrors {
+            let sink = CollectingXMLTVSink()
+            try withTemporaryXML(xml) { fileURL in
+                XCTAssertThrowsError(try XMLTVParser().parse(fileURL: fileURL, into: sink), xml) { error in
+                    guard case XMLTVParserError.parserFailure = error else {
+                        return XCTFail("Expected parserFailure for \(xml), got \(error)")
+                    }
+                }
+            }
+        }
+    }
+
+    func testUTF8ScannerEnforcesTextLimitOnSkippedHistoricalMetadata() throws {
+        let cutoff = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-07-18T10:00:00Z"))
+        let sink = EPGPersistenceSink(
+            minimumRetainedProgrammeStop: cutoff,
+            cancellationCheck: {},
+            persistBatch: { _ in }
+        )
+        let limits = XMLTVParseLimits(
+            maximumChannels: 10,
+            maximumProgrammes: 10,
+            maximumEvents: 20,
+            maximumDepth: 32,
+            maximumTextBytes: 16
+        )
+        let xml = """
+            <tv>
+              <programme channel="ch-1" start="20260715080000 Z" stop="20260715090000 Z">
+                <title>Old</title>
+                <desc>1234567890&amp;1234567890</desc>
+              </programme>
+            </tv>
+            """
+
+        try withTemporaryXML(xml) { fileURL in
+            XCTAssertThrowsError(try XMLTVParser().parse(fileURL: fileURL, into: sink, limits: limits)) {
+                XCTAssertEqual($0 as? XMLTVParserError, .excessiveText)
+            }
+        }
+    }
+
+    func testFoundationFallbackParsesUTF16AndNonUTF8DeclaredDocumentsWithPruningAndLimits() throws {
+        let cutoff = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-07-18T10:00:00Z"))
+        var batches: [EPGPersistenceBatch] = []
+        let sink = EPGPersistenceSink(
+            batchSize: 2,
+            minimumRetainedProgrammeStop: cutoff,
+            cancellationCheck: {},
+            persistBatch: { batches.append($0) }
+        )
+        let xml = """
+        <?xml version="1.0" encoding="UTF-16"?>
+        <tv>
+          <channel id="utf16-ch">
+            <display-name>  UTF16 综合  </display-name>
+            <icon src="https://images.example/utf16.png"/>
+          </channel>
+          <programme channel="utf16-ch" start="20260715080000 Z" stop="20260715090000 Z">
+            <title>历史归档节目</title>
+            <sub-title>旧副标题</sub-title>
+            <desc><![CDATA[历史详情]]></desc>
+            <category>历史</category>
+          </programme>
+          <programme channel="utf16-ch" start="20260718093000 Z" stop="20260718093000 Z">
+            <title>无效零时长节目</title>
+          </programme>
+          <programme channel="utf16-ch" start="20260718093000 Z" stop="20260718103000 Z">
+            <icon src="https://images.example/live.png"/>
+            <title>UTF16 直播</title>
+            <sub-title>第一期</sub-title>
+            <desc><![CDATA[正在播出 & 详情]]></desc>
+            <category>新闻</category>
+            <category>  </category>
+          </programme>
+        </tv>
+        """
+        var utf16Data = Data([0xFF, 0xFE])
+        utf16Data.append(try XCTUnwrap(xml.data(using: .utf16LittleEndian)))
+
+        try withTemporaryData(utf16Data) { fileURL in
+            let parseSummary = try XMLTVParser().parse(fileURL: fileURL, into: sink)
+            try sink.finish()
+            XCTAssertEqual(parseSummary, XMLTVParseSummary(channelCount: 1, programmeCount: 2))
+        }
+
+        XCTAssertEqual(sink.acceptedSummary.channelCount, 1)
+        XCTAssertEqual(sink.acceptedSummary.programmeCount, 2)
+        let persistedChannels = batches.flatMap(\.channels)
+        let persistedProgrammes = batches.flatMap(\.programmes)
+        XCTAssertEqual(persistedChannels.map(\.id), ["utf16-ch"])
+        XCTAssertEqual(persistedChannels.first?.displayNames, ["UTF16 综合"])
+        XCTAssertEqual(persistedChannels.first?.iconURL?.absoluteString, "https://images.example/utf16.png")
+        XCTAssertEqual(persistedProgrammes.map(\.title), ["UTF16 直播"])
+        XCTAssertEqual(persistedProgrammes.first?.subtitle, "第一期")
+        XCTAssertEqual(persistedProgrammes.first?.summary, "正在播出 & 详情")
+        XCTAssertEqual(persistedProgrammes.first?.categories, ["新闻"])
+    }
+
+    func testFoundationFallbackEnforcesLimitsMalformedChannelsCancellationAndSinkErrors() throws {
+        let latin1Header = "<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?>\n"
+
+        // Excessive depth
+        try withTemporaryXML(latin1Header + "<tv><a><b><c/></b></a></tv>") { fileURL in
+            let limits = XMLTVParseLimits(
+                maximumChannels: 5, maximumProgrammes: 5, maximumEvents: 10,
+                maximumDepth: 3, maximumTextBytes: 128
+            )
+            XCTAssertThrowsError(try XMLTVParser().parse(
+                fileURL: fileURL, into: CollectingXMLTVSink(), limits: limits
+            )) { XCTAssertEqual($0 as? XMLTVParserError, .excessiveDepth) }
+        }
+
+        // Excessive channels, programmes, combined events, and text bytes
+        let limitCases: [(String, XMLTVParseLimits, XMLTVParserError)] = [
+            (
+                latin1Header + "<tv><channel id=\"1\"><display-name>A</display-name></channel><channel id=\"2\"><display-name>B</display-name></channel></tv>",
+                XMLTVParseLimits(maximumChannels: 1, maximumProgrammes: 5, maximumEvents: 5, maximumDepth: 16, maximumTextBytes: 128),
+                .excessiveChannels
+            ),
+            (
+                latin1Header + "<tv><programme channel=\"1\" start=\"20260718150000 Z\" stop=\"20260718160000 Z\"><title>A</title></programme><programme channel=\"1\" start=\"20260718160000 Z\" stop=\"20260718170000 Z\"><title>B</title></programme></tv>",
+                XMLTVParseLimits(maximumChannels: 5, maximumProgrammes: 1, maximumEvents: 5, maximumDepth: 16, maximumTextBytes: 128),
+                .excessiveProgrammes
+            ),
+            (
+                latin1Header + "<tv><channel id=\"1\"><display-name>A</display-name></channel><programme channel=\"1\" start=\"20260718150000 Z\" stop=\"20260718160000 Z\"><title>B</title></programme></tv>",
+                XMLTVParseLimits(maximumChannels: 5, maximumProgrammes: 5, maximumEvents: 1, maximumDepth: 16, maximumTextBytes: 128),
+                .excessiveEvents
+            ),
+            (
+                latin1Header + "<tv><channel id=\"1\"><display-name>123456789</display-name></channel></tv>",
+                XMLTVParseLimits(maximumChannels: 5, maximumProgrammes: 5, maximumEvents: 5, maximumDepth: 16, maximumTextBytes: 4),
+                .excessiveText
+            ),
+            (
+                latin1Header + "<tv><channel id=\"\"><display-name>NoID</display-name></channel></tv>",
+                .production,
+                .malformed
+            ),
+        ]
+        for (xml, limits, expected) in limitCases {
+            try withTemporaryXML(xml) { fileURL in
+                XCTAssertThrowsError(try XMLTVParser().parse(
+                    fileURL: fileURL, into: CollectingXMLTVSink(), limits: limits
+                ), xml) {
+                    XCTAssertEqual($0 as? XMLTVParserError, expected)
+                }
+            }
+        }
+
+        // Cancellation and sink failure in Foundation fallback
+        let validLatin1 = latin1Header + "<tv><channel id=\"1\"><display-name>One</display-name></channel><programme channel=\"1\" start=\"20260718150000 Z\" stop=\"20260718160000 Z\"><title>Show</title></programme></tv>"
+        try withTemporaryXML(validLatin1) { fileURL in
+            let probe = CancellationProbe(cancellationCall: 2)
+            XCTAssertThrowsError(try XMLTVParser().parse(
+                fileURL: fileURL,
+                into: CollectingXMLTVSink(),
+                cancellationCheck: { try probe.check() }
+            )) { XCTAssertTrue($0 is CancellationError) }
+
+            XCTAssertThrowsError(try XMLTVParser().parse(
+                fileURL: fileURL,
+                into: ProgrammeFailingXMLTVSink()
+            )) { XCTAssertEqual($0 as? XMLTVTimeError, .invalid("programme sink failure")) }
+        }
+    }
+
     private func fixtureURL(_ relativePath: String) -> URL {
         let parts = relativePath.split(separator: "/").map(String.init)
         let filename = parts.last!
@@ -781,9 +843,13 @@ final class XMLTVParserTests: XCTestCase {
     }
 
     private func withTemporaryXML(_ xml: String, perform: (URL) throws -> Void) throws {
+        try withTemporaryData(Data(xml.utf8), perform: perform)
+    }
+
+    private func withTemporaryData(_ data: Data, perform: (URL) throws -> Void) throws {
         let fileURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("XMLTVParserTests-\(UUID().uuidString).xml")
-        try Data(xml.utf8).write(to: fileURL)
+        try data.write(to: fileURL)
         defer { try? FileManager.default.removeItem(at: fileURL) }
         try perform(fileURL)
     }

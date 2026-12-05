@@ -34,30 +34,6 @@ final class YADIFGoldenPixelTests: XCTestCase {
         bffOutput: "setfield=tff,separatefields,select=eq(mod(n\\,4)\\,1)+eq(mod(n\\,4)\\,2),weave=first_field=bottom,yadif=mode=send_field:parity=bff:deint=all,trim=start_frame=2:end_frame=8,format=p010le"
     )
 
-    func testPublicContractsAreSendableAndFailureValuesAreExact() throws {
-        assertSendable(YADIFJob.self)
-        assertSendable(YADIFFailure.self)
-        assertSendable(ProgressiveSurfacePool.self)
-
-        let failures: [YADIFFailure] = [
-            .invalidDimensions,
-            .unsupportedPixelFormat(kCVPixelFormatType_32BGRA),
-            .poolCreationFailed(-1),
-            .poolAllocationFailed(-2),
-            .nonIOSurfaceOutput,
-            .invalidPlaneLayout,
-            .metalTextureCacheCreationFailed(-3),
-            .metalTextureMappingFailed(plane: 1, status: -4),
-            .shaderLibraryUnavailable,
-            .shaderFunctionUnavailable("missing"),
-            .pipelineCreationFailed,
-            .commandBufferAllocationFailed,
-            .commandEncoderAllocationFailed,
-            .commandFailed,
-        ]
-        XCTAssertEqual(failures, failures)
-    }
-
     func testManifestMatchesLockSizesHashesAndGeneratorContract() throws {
         let root = repositoryRoot
         let manifestURL = root.appendingPathComponent(
@@ -169,64 +145,6 @@ final class YADIFGoldenPixelTests: XCTestCase {
             p010Inputs[1],
             "P010 TFF and BFF inputs must exercise different woven pictures"
         )
-    }
-
-    func testScriptsPinNonGPLIgnoredHostOracleAndUseAtomicValidatedOutputs() throws {
-        let build = try String(
-            contentsOf: repositoryRoot.appendingPathComponent("Scripts/build-yadif-reference.sh"),
-            encoding: .utf8
-        )
-        let generate = try String(
-            contentsOf: repositoryRoot.appendingPathComponent("Scripts/generate-yadif-goldens.sh"),
-            encoding: .utf8
-        )
-        let notices = try String(
-            contentsOf: repositoryRoot.appendingPathComponent("THIRD_PARTY_NOTICES"),
-            encoding: .utf8
-        )
-        for required in [
-            "--disable-autodetect", "--disable-everything", "--disable-network",
-            "--disable-gpl", "--disable-nonfree", "--disable-version3",
-            "--disable-ffprobe", "--disable-ffplay",
-            "--enable-decoder=wrapped_avframe",
-            "--enable-filter=testsrc2,format,scale,setfield,separatefields,select,weave,yadif,trim",
-        ] {
-            XCTAssertTrue(build.contains(required), required)
-        }
-        XCTAssertTrue(build.contains("Vendor/FFmpeg/Work/yadif-reference"))
-        XCTAssertTrue(build.contains("status --porcelain"))
-        XCTAssertTrue(build.contains("CONFIG_GPL 0"))
-        XCTAssertTrue(generate.contains("mktemp -d"))
-        XCTAssertTrue(generate.contains(Self.nv12SourceRecipe))
-        XCTAssertTrue(generate.contains(Self.p010SourceRecipe))
-        XCTAssertFalse(generate.contains("testsrc2=size=64x36"))
-        XCTAssertTrue(generate.contains("trim=start_frame=2:end_frame=8"))
-        XCTAssertTrue(generate.contains("setfield=tff,separatefields"))
-        XCTAssertTrue(generate.contains("eq(mod(n\\,4)\\,0)+eq(mod(n\\,4)\\,3)"))
-        XCTAssertTrue(generate.contains("weave=first_field=top"))
-        XCTAssertTrue(generate.contains("eq(mod(n\\,4)\\,1)+eq(mod(n\\,4)\\,2)"))
-        XCTAssertTrue(generate.contains("weave=first_field=bottom"))
-        XCTAssertTrue(generate.contains("progressive.bin"))
-        XCTAssertTrue(generate.contains("cmp -s - <("))
-        XCTAssertTrue(generate.contains("verify_unique_luma_frames nv12 tff 3456 2304"))
-        XCTAssertTrue(generate.contains("verify_unique_luma_frames nv12 bff 3456 2304"))
-        XCTAssertTrue(generate.contains("verify_unique_luma_frames p010 tff 6912 4608"))
-        XCTAssertTrue(generate.contains("verify_unique_luma_frames p010 bff 6912 4608"))
-        XCTAssertTrue(generate.contains("TFF and BFF inputs are unexpectedly identical"))
-        XCTAssertTrue(generate.contains("17280"))
-        XCTAssertTrue(generate.contains("20736"))
-        XCTAssertTrue(generate.contains("34560"))
-        XCTAssertTrue(generate.contains("41472"))
-        XCTAssertTrue(generate.contains("verify_p010_low_bits"))
-        XCTAssertTrue(generate.contains("format=p010le"))
-        XCTAssertTrue(generate.contains("jq -n -S"))
-        XCTAssertFalse(generate.contains("command -v ffmpeg"))
-        XCTAssertFalse(build.contains("tinterlace"))
-        XCTAssertFalse(generate.contains("tinterlace"))
-        XCTAssertFalse(build.contains("--enable-gpl"))
-        XCTAssertTrue(notices.contains("development/test-only YADIF oracle"))
-        XCTAssertTrue(notices.contains("independent implementation"))
-        XCTAssertTrue(notices.contains("does not copy FFmpeg source"))
     }
 
     func testPoolPreservesFormatSurfaceIdentityAndProgressiveAttachments() throws {
@@ -644,44 +562,6 @@ final class YADIFGoldenPixelTests: XCTestCase {
 
         token = nil
         XCTAssertNil(retainedMapper, "the texture-cache owner must deinit after token release")
-    }
-
-    func testProductionYADIFSourcesNeverLockDownloadCommitOrWaitAndCompileBothKernels() throws {
-        let directory = repositoryRoot.appendingPathComponent(
-            "Sources/VPlayerPlayback/Deinterlace/YADIF"
-        )
-        let lowLevelSwift = try ["YADIFTypes.swift", "ProgressiveSurfacePool.swift"].map {
-            try String(contentsOf: directory.appendingPathComponent($0), encoding: .utf8)
-        }.joined(separator: "\n")
-        let processor = try String(
-            contentsOf: directory.appendingPathComponent("YADIFProcessor.swift"),
-            encoding: .utf8
-        )
-        let swift = lowLevelSwift + "\n" + processor
-        let metal = try String(
-            contentsOf: directory.appendingPathComponent("YADIF.metal"),
-            encoding: .utf8
-        )
-        for forbidden in [
-            "CVPixelBufferLockBaseAddress", "CVPixelBufferGetBaseAddress", ".getBytes(",
-            "waitUntilCompleted",
-        ] {
-            XCTAssertFalse(swift.contains(forbidden), forbidden)
-        }
-        XCTAssertFalse(lowLevelSwift.contains(".commit()"), "kernel encoder must not commit")
-        XCTAssertEqual(processor.components(separatedBy: ".commit()").count - 1, 1)
-        XCTAssertTrue(metal.contains("kernel void yadifPlane8"))
-        XCTAssertTrue(metal.contains("kernel void yadifPlane16"))
-        XCTAssertTrue(metal.contains("kernel void yadifChroma8"))
-        XCTAssertTrue(metal.contains("kernel void yadifChroma16"))
-        XCTAssertTrue(metal.contains("threadgroup_barrier"))
-        XCTAssertTrue(metal.contains("[[threadgroup(0)]]"))
-        XCTAssertTrue(lowLevelSwift.contains("setThreadgroupMemoryLength"))
-        // A per-sample component index taken from a uniform cannot live in a
-        // register, so every one of the two dozen samples a synthesized pixel
-        // takes would round-trip through scratch memory.
-        XCTAssertFalse(metal.contains("componentCount"))
-        XCTAssertFalse(metal.lowercased().contains("placeholder"))
     }
 
     func testThreadgroupLayoutCapsHeightAndHonorsDynamicMemoryLimit() {
@@ -1131,8 +1011,6 @@ final class YADIFGoldenPixelTests: XCTestCase {
             .deletingLastPathComponent()
             .deletingLastPathComponent()
     }
-
-    private func assertSendable<T: Sendable>(_: T.Type) {}
 }
 
 private struct GoldenManifest: Decodable {

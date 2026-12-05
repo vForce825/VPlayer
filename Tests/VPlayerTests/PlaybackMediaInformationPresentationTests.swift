@@ -4,7 +4,9 @@
 
 import Foundation
 import XCTest
+#if !VPLAYER_MACOS_HEADLESS_TESTS
 @testable import VPlayer
+#endif
 @testable import VPlayerCore
 @testable import VPlayerPlayback
 

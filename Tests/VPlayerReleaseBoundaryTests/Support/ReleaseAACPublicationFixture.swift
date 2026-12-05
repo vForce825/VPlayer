@@ -4,7 +4,6 @@
 
 import AVFoundation
 import AudioToolbox
-import Darwin
 import Foundation
 import XCTest
 @testable import VPlayerPlayback
@@ -75,33 +74,15 @@ final class ReleaseAACSeed: @unchecked Sendable {
     let proof: EpochFormatProof
     let packets: [ReleasePacket]
     let endpointAuthority: AACEffectiveEndpointAuthority
-    var endpoint: AACEffectiveEndpointReceipt { endpointAuthority.receipt }
-    let commonBoundaries: [ExactMediaTime]
-    let liveEdge: ExactMediaTime
-    fileprivate let encodedBuffers: [CMSampleBuffer]
-    fileprivate let streamSummary: AACStreamSummary
 
     fileprivate init(relay: SegmentReportRelay, initialization: SealedMediaObject,
                  proof: EpochFormatProof, packets: [ReleasePacket],
-                 endpointAuthority: AACEffectiveEndpointAuthority,
-                 encodedBuffers: [CMSampleBuffer], streamSummary: AACStreamSummary) throws {
+                 endpointAuthority: AACEffectiveEndpointAuthority) {
         self.relay = relay
         self.initialization = initialization
         self.proof = proof
         self.packets = packets
         self.endpointAuthority = endpointAuthority
-        self.encodedBuffers = encodedBuffers
-        self.streamSummary = streamSummary
-        let effectiveEnd = endpointAuthority.receipt.lastEffectiveEnd
-        let latestThreeSecondBoundary = try effectiveEnd.subtracting(
-            ExactMediaTime(value: 3, timescale: 1)
-        )
-        commonBoundaries = Array(Set(
-            packets.map(\.receipt.presentationRange.start) + [latestThreeSecondBoundary]
-        )).sorted { CMTimeCompare($0.cmTime, $1.cmTime) < 0 }
-        // PublicationCoverage 的共同末端必须是可呈现有效端点；writer 物理尾端 Q
-        // 含 AAC trailing prime，不能拿来计算 E-3 秒的 prepared playhead。
-        liveEdge = effectiveEnd
     }
 
     static func make(itemGeneration: UInt64 = 19,
@@ -119,7 +100,7 @@ final class ReleaseAACSeed: @unchecked Sendable {
         let calibrator = AACPrimingCalibrator()
         let request = try AACRenditionRequest(
             layout: RenditionAudioLayout(labels: layoutLabels),
-            capabilityVersion: "task21-real-avplayer-v1")
+            capabilityVersion: "release-boundary-avplayer-v1")
         let calibration = try await calibrator.calibrate(
             plan: try AACCalibrationPlan.build([request]))
         let encoder = try XCTUnwrap(calibration.encoders.first)
@@ -247,8 +228,7 @@ final class ReleaseAACSeed: @unchecked Sendable {
         try writer.start(at: effectiveStart)
         try await writer.appendAACEncodedEpochAwaitingReadiness(epoch, coordinator: boundary)
         return ReleasePendingAACSeed(
-            writer: writer, sink: sink, relay: relay, epoch: epoch,
-            encodedBuffers: coalesced, streamSummary: summary)
+            writer: writer, sink: sink, relay: relay, epoch: epoch)
     }
 
     fileprivate static func finish(_ pending: ReleasePendingAACSeed) async throws
@@ -509,22 +489,13 @@ private final class ReleasePendingAACSeed: @unchecked Sendable {
     let sink: ReleaseSystemSink
     let relay: SegmentReportRelay
     let epoch: AACEncodedEpoch
-    let encodedBuffers: [CMSampleBuffer]
-    let streamSummary: AACStreamSummary
 
     init(writer: SegmentedFMP4Writer, sink: ReleaseSystemSink,
-         relay: SegmentReportRelay, epoch: AACEncodedEpoch,
-         encodedBuffers: [CMSampleBuffer], streamSummary: AACStreamSummary) {
+         relay: SegmentReportRelay, epoch: AACEncodedEpoch) {
         self.writer = writer
         self.sink = sink
         self.relay = relay
         self.epoch = epoch
-        self.encodedBuffers = encodedBuffers
-        self.streamSummary = streamSummary
-    }
-
-    var terminalBinding: AACWriterTerminalBinding {
-        get throws { try XCTUnwrap(writer.aacTerminalBinding) }
     }
 
     func finish() async throws -> ReleaseAACSeed {
@@ -549,8 +520,7 @@ private final class ReleasePendingAACSeed: @unchecked Sendable {
         return ReleaseFinishedAACSeed(
             writer: writer, relay: relay, epoch: epoch,
             initialization: initialization, media: media, proof: proof,
-            packets: packets, encodedBuffers: encodedBuffers,
-            streamSummary: streamSummary)
+            packets: packets)
     }
 }
 
@@ -562,14 +532,11 @@ private final class ReleaseFinishedAACSeed: @unchecked Sendable {
     let media: [SealedMediaObject]
     let proof: EpochFormatProof
     let packets: [ReleasePacket]
-    let encodedBuffers: [CMSampleBuffer]
-    let streamSummary: AACStreamSummary
 
     init(writer: SegmentedFMP4Writer, relay: SegmentReportRelay,
          epoch: AACEncodedEpoch, initialization: SealedMediaObject,
          media: [SealedMediaObject], proof: EpochFormatProof,
-         packets: [ReleasePacket], encodedBuffers: [CMSampleBuffer],
-         streamSummary: AACStreamSummary) {
+         packets: [ReleasePacket]) {
         self.writer = writer
         self.relay = relay
         self.epoch = epoch
@@ -577,18 +544,15 @@ private final class ReleaseFinishedAACSeed: @unchecked Sendable {
         self.media = media
         self.proof = proof
         self.packets = packets
-        self.encodedBuffers = encodedBuffers
-        self.streamSummary = streamSummary
     }
 
     func sealEndpoint() throws -> ReleaseAACSeed {
         let authority = try writer.makeAACEffectiveEndpointAuthority(
             epoch: epoch, initializationObject: initialization,
             mediaObjects: media)
-        return try ReleaseAACSeed(
+        return ReleaseAACSeed(
             relay: relay, initialization: initialization, proof: proof,
-            packets: packets, endpointAuthority: authority,
-            encodedBuffers: encodedBuffers, streamSummary: streamSummary)
+            packets: packets, endpointAuthority: authority)
     }
 }
 
@@ -683,7 +647,6 @@ final class ReleaseAACPublicationFixture: @unchecked Sendable {
     let endpointAuthority: AACEffectiveEndpointAuthority
     private let teardownLock = NSLock()
     private var teardownState = TeardownState.active
-    private var teardownAttempts = 0
 
     private init(server: LoopbackHTTPServer,
                  source: LoopbackAVPlayerPreparationEvidenceSource,
@@ -809,16 +772,11 @@ final class ReleaseAACPublicationFixture: @unchecked Sendable {
             timelineMappingAuthority: timeline)
     }
 
-    var teardownAttemptCount: Int {
-        teardownLock.withLock { teardownAttempts }
-    }
-
     func teardown() throws {
         let action: Result<Void, ReleaseFixtureTeardownError>? = teardownLock.withLock {
             switch teardownState {
             case .active:
                 teardownState = .running
-                teardownAttempts += 1
                 return nil
             case .running:
                 return .failure(.inProgress)

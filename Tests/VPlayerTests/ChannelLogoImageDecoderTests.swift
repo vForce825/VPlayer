@@ -5,24 +5,30 @@
 import ImageIO
 import UniformTypeIdentifiers
 import XCTest
+#if !VPLAYER_MACOS_HEADLESS_TESTS
 @testable import VPlayer
+#endif
 
 final class ChannelLogoImageDecoderTests: XCTestCase {
-    func testDimensionPredicateRejectsOversizedAndOverflowingImages() {
+    func testDimensionPredicateRejectsZeroNegativeOversizedAndOverflowingImages() {
         let decoder = ChannelLogoImageDecoder()
 
         XCTAssertTrue(decoder.accepts(width: 8_192, height: 2_048))
+        XCTAssertFalse(decoder.accepts(width: 0, height: 100))
+        XCTAssertFalse(decoder.accepts(width: 100, height: 0))
+        XCTAssertFalse(decoder.accepts(width: -1, height: 100))
         XCTAssertFalse(decoder.accepts(width: 8_193, height: 1))
         XCTAssertFalse(decoder.accepts(width: 4_097, height: 4_096))
         XCTAssertFalse(decoder.accepts(width: Int.max, height: 2))
     }
 
-    func testMalformedDataIsRejected() {
-        XCTAssertNil(
-            ChannelLogoImageDecoder().decodeThumbnail(
-                from: Data("not-an-image".utf8)
-            )
-        )
+    func testEmptyMalformedAndSVGPayloadsAreRejected() {
+        let decoder = ChannelLogoImageDecoder()
+        let svg = Data("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"64\" height=\"64\"><rect width=\"64\" height=\"64\"/></svg>".utf8)
+
+        XCTAssertNil(decoder.decodeThumbnail(from: Data()))
+        XCTAssertNil(decoder.decodeThumbnail(from: Data("not-an-image".utf8)))
+        XCTAssertNil(decoder.decodeThumbnail(from: svg))
     }
 
     func testRealOversizedPNGMetadataIsRejectedBeforeThumbnailDecode() throws {
@@ -35,19 +41,64 @@ final class ChannelLogoImageDecoderTests: XCTestCase {
     }
 
     func testValidWideImageIsDownsampledToThumbnailLimit() throws {
-        let encoded = try makePNG(width: 2_048, height: 1)
+        let encoded = try makeEncodedImage(width: 2_048, height: 1, type: .png)
 
         let decoded = try XCTUnwrap(
             ChannelLogoImageDecoder().decodeThumbnail(from: encoded)
         )
 
-        XCTAssertEqual(decoded.image.cgImage?.width, 1_024)
-        XCTAssertEqual(decoded.image.cgImage?.height, 1)
-        let cgImage = try XCTUnwrap(decoded.image.cgImage)
+        let cgImage = try XCTUnwrap(decoded.image.logoCGImage)
+        XCTAssertEqual(cgImage.width, 1_024)
+        XCTAssertEqual(cgImage.height, 1)
         XCTAssertEqual(
             decoded.cost,
             cgImage.bytesPerRow * cgImage.height
         )
+    }
+
+    func testSmallImageIsNotUpscaledBeyondNativeDimensions() throws {
+        let encoded = try makeEncodedImage(width: 24, height: 12, type: .png)
+
+        let decoded = try XCTUnwrap(
+            ChannelLogoImageDecoder().decodeThumbnail(from: encoded)
+        )
+
+        let cgImage = try XCTUnwrap(decoded.image.logoCGImage)
+        XCTAssertEqual(cgImage.width, 24)
+        XCTAssertEqual(cgImage.height, 12)
+    }
+
+    func testEXIFOrientationTransformIsAppliedDuringDecode() throws {
+        // Orientation 6 = 90° clockwise rotation, swapping 40x20 into 20x40.
+        let encoded = try makeEncodedImage(
+            width: 40,
+            height: 20,
+            type: .jpeg,
+            properties: [kCGImagePropertyOrientation: 6]
+        )
+
+        let decoded = try XCTUnwrap(
+            ChannelLogoImageDecoder().decodeThumbnail(from: encoded)
+        )
+
+        let cgImage = try XCTUnwrap(decoded.image.logoCGImage)
+        XCTAssertEqual(cgImage.width, 20)
+        XCTAssertEqual(cgImage.height, 40)
+    }
+
+    func testExtensionlessWebPBytesDecodeWhenSupported() throws {
+        // Minimal valid lossless 1x1 VP8L WebP bitstream (no filename/MIME hint).
+        let webpBytes = try XCTUnwrap(Data(base64Encoded:
+            "UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAfQ//73v/+BiOh/AAA="
+        ))
+
+        let decoded = try XCTUnwrap(
+            ChannelLogoImageDecoder().decodeThumbnail(from: webpBytes)
+        )
+
+        let cgImage = try XCTUnwrap(decoded.image.logoCGImage)
+        XCTAssertEqual(cgImage.width, 1)
+        XCTAssertEqual(cgImage.height, 1)
     }
 
     func testOnePixelPNGRemainsDecodable() throws {
@@ -59,11 +110,17 @@ final class ChannelLogoImageDecoderTests: XCTestCase {
             ChannelLogoImageDecoder().decodeThumbnail(from: data)
         )
 
-        XCTAssertEqual(decoded.image.cgImage?.width, 1)
-        XCTAssertEqual(decoded.image.cgImage?.height, 1)
+        let cgImage = try XCTUnwrap(decoded.image.logoCGImage)
+        XCTAssertEqual(cgImage.width, 1)
+        XCTAssertEqual(cgImage.height, 1)
     }
 
-    private func makePNG(width: Int, height: Int) throws -> Data {
+    private func makeEncodedImage(
+        width: Int,
+        height: Int,
+        type: UTType,
+        properties: [CFString: Any]? = nil
+    ) throws -> Data {
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         let context = try XCTUnwrap(CGContext(
             data: nil,
@@ -80,11 +137,11 @@ final class ChannelLogoImageDecoderTests: XCTestCase {
         let encoded = NSMutableData()
         let destination = try XCTUnwrap(CGImageDestinationCreateWithData(
             encoded,
-            UTType.png.identifier as CFString,
+            type.identifier as CFString,
             1,
             nil
         ))
-        CGImageDestinationAddImage(destination, image, nil)
+        CGImageDestinationAddImage(destination, image, properties as CFDictionary?)
         XCTAssertTrue(CGImageDestinationFinalize(destination))
         return encoded as Data
     }

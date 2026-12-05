@@ -365,6 +365,48 @@ final class PresentationRelayTests: XCTestCase {
         }
     }
 
+    func testSafetyIngressAndFinalPresentationFenceHaveDeterministicCommitOrder() async throws {
+        // Safety 先赢：final fence 必须先消费 pending reset，再校验 installed/prepared context；
+        // 旧 projection 不能被提交给独立 relay。
+        let safetyFirst = try PlaybackControllerTestFixture()
+        await safetyFirst.start()
+        let rejectedRelay = PlaybackPresentationRelay(allocator: safetyFirst.registry.allocator)
+        let rejectedProbe = PresentationStreamProbe(stream: try rejectedRelay.presentations())
+        safetyFirst.registry.executor.safetyIngress.performSyncIngress(.mediaServicesReset)
+
+        let committedAfterReset = try safetyFirst.registry.commitInstalledPresentation(to: rejectedRelay)
+
+        XCTAssertEqual(committedAfterReset, .supersededBySafety)
+        await controlExecutorFence(safetyFirst.registry)
+        for _ in 0..<20 { await Task.yield() }
+        XCTAssertFalse(rejectedProbe.snapshot.replacements.contains(where: { $0.desired != nil }))
+        rejectedProbe.cancel()
+        await safetyFirst.controller.stop()
+
+        // Publish 先赢：后到 reset 必须以更高 revision 发布 nil；即使旧 delivery 延迟，
+        // 最终也不能让低 revision 的 nonnil 覆盖 terminal/replacement nil。
+        let publishFirst = try PlaybackControllerTestFixture()
+        await publishFirst.start()
+        let first = try XCTUnwrap(publishFirst.factory.createdBackends.first)
+        first.setHoldStop(true)
+        let acceptedProbe = try await publishFirst.presentationProbe()
+        let sawInitial = await acceptedProbe.waitUntil { $0.replacements.last?.desired != nil }
+        XCTAssertTrue(sawInitial, "publish-first 缺初始 nonnil")
+        let accepted = try XCTUnwrap(acceptedProbe.snapshot.replacements.last)
+
+        publishFirst.owner.monitor.emit(.mediaServicesWereReset)
+        let sawNil = await acceptedProbe.waitUntil { snap in
+            snap.replacements.contains {
+                $0.revision > accepted.revision && $0.desired == nil
+            }
+        }
+        XCTAssertTrue(sawNil, "后到 reset 未以更高 revision 清 presentation")
+        XCTAssertNil(acceptedProbe.snapshot.replacements.last?.desired)
+        first.confirmStop()
+        await publishFirst.controller.stop()
+        acceptedProbe.cancel()
+    }
+
     private func identity(nonce: UInt64) -> PresentationIdentity {
         let session = PlaybackSessionIdentity(sessionID: 1, requestID: UUID())
         let backend = PlaybackBackendIdentity(sessionIdentity: session, backendGeneration: nonce)

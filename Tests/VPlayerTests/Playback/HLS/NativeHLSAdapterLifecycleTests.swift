@@ -358,7 +358,7 @@ final class NativeHLSAdapterLifecycleTests: XCTestCase {
                    let observation = pending.ticket, let stability = try registry.armOutputRouteStability(observation: observation) {
                     clock.set(max(clock.nowNanoseconds, stability.deadlineInstant))
                 }
-                try await Task.sleep(for: .milliseconds(5))
+                await Task.yield()
             }
             guard predicate() else { throw HLSSourceError.deadline }
         }
@@ -1275,465 +1275,85 @@ final class NativeHLSAdapterLifecycleTests: XCTestCase {
             sourceCharge: original.sourceCharge, factsCharge: HLSApplicationLifetimeCharge(bytes: HLSPreflightMemoryLimits.factsRetention))
     }
 
-}
+    func testHomePodAVPlayerSessionClaimDeniesCrossSessionAndDuplicateClaims() throws {
+        let sessionA = PlaybackSessionIdentity(sessionID: 101, requestID: UUID())
+        let sessionB = PlaybackSessionIdentity(sessionID: 102, requestID: UUID())
+        let driver = NativeFixtureDriver()
+        let session = try HomePodAVPlayerSession(identity: sessionA, driver: driver)
 
-/// Every exit, including assertion helper timeout and a throwing test body,
-/// releases gates and joins tasks before Registry/controller teardown finishes.
-@MainActor
-private final class NativeAdapterFixture {
-    enum Phase: CaseIterable { case probe, capabilities, ready, preroll, tracks, format }
-    let registry: ControlTaskRegistry
-    let controller: PlaybackController
-    let driver = NativeFixtureDriver()
-    let inspector: NativeFixtureInspector
-    let factory: NativeFixtureFactory
-    let probe = NativeFixtureProbe()
-    var gates: [NativeFixtureGate] = []
-    var tasks: [Task<Void, Never>] = []
-    var metadata: [PlaybackMediaInformation?] = []
-    var cleanupCompleted = false
-    private let manualClock: ManualPlaybackClock?
-    private init(generated: Bool, singleMedia: Bool, metrics: PlaybackMetrics?, clock: ManualPlaybackClock?) throws {
-        manualClock = clock
-        registry = clock.map { ControlTaskRegistry(allocator: PlaybackIdentityAllocator(), clock: $0) } ?? ControlTaskRegistry(allocator: PlaybackIdentityAllocator())
-        inspector = NativeFixtureInspector(driver: driver)
-        probe.generated = generated
-        factory = NativeFixtureFactory(driver: driver, inspector: inspector, probe: probe, generated: generated, singleMedia: singleMedia, metrics: metrics)
-        let sdk = FakeAudioSessionSDK(initialPorts: .airPlay)
-        let monitor = SystemAudioEventMonitor(safetyIngress: registry.executor.safetyIngress, notificationCenter: NotificationCenter())
-        let owner = try PlaybackAudioSessionOwner(registry: registry, sdk: sdk, monitor: monitor)
-        controller = PlaybackController(registry: registry, audioSessionOwner: owner,
-            routeService: PlaybackAudioRouteService(registry: registry, owner: owner), backendFactory: factory)
-        inspector.preflightDiagnosticAlive = { [weak probe] in probe?.diagnosticAlive == true }
-    }
-    static func withFixture(generated: Bool = false, singleMedia: Bool = false, metrics: PlaybackMetrics? = nil, clock: ManualPlaybackClock? = nil,
-                            _ body: (NativeAdapterFixture) async throws -> Void) async throws {
-        let fixture = try NativeAdapterFixture(generated: generated, singleMedia: singleMedia, metrics: metrics, clock: clock)
-        var failure: (any Error)?
-        do { try await body(fixture) } catch { failure = error }
-        fixture.gates.forEach { $0.release() }
-        fixture.tasks.forEach { $0.cancel() }
-        for task in fixture.tasks { await task.value }
-        await fixture.controller.stop()
-        await fixture.registry.joinOwnedTerminalCleanup()
-        fixture.factory.backend = nil
-        fixture.tasks.removeAll(); fixture.metadata.removeAll()
-        fixture.cleanupCompleted = true
-        XCTAssertNil(fixture.driver.currentItemIdentity)
-        XCTAssertEqual(fixture.driver.rate, 0)
-        XCTAssertNil(fixture.registry.outputResourceContextSnapshot())
-        if let failure { throw failure }
-    }
-    var isPlaying: Bool {
-        let context = registry.outputResourceContextSnapshot()
-        guard let context, let task = context.sourceTask else { return false }
-        return context.prepared && context.interval != nil && registry.phase(of: task) == .terminal(.completed)
-            && driver.rate > 0 && driver.currentItemIdentity != nil
-    }
-    var failure: PlaybackFailure? {
-        if case let .failed(failure) = registry.playbackStateSnapshot() { return failure }
-        return nil
-    }
-    func spawn(_ body: @escaping @MainActor () async -> Void) { tasks.append(Task { await body() }) }
-    func prepareInvocation() throws -> ControlTaskRegistry.BackendPrepareInvocation {
-        let ticket = try XCTUnwrap(registry.outputResourceContextSnapshot()?.prepareTicket)
-        let authority = try XCTUnwrap(factory.backend?.backendPublicationReplacementAuthoritySlot.currentAuthority())
-        return .init(ticket: ticket, replacementAuthority: authority)
-    }
-    func observeMetadata() async {
-        let stream = await controller.playbackMediaInformation()
-        spawn {
-            for await information in stream {
-                self.metadata.append(information)
-                if Task.isCancelled { break }
-            }
+        // Cross-session claim is denied and does not consume the claim slot.
+        let foreignBackend = PlaybackBackendIdentity(sessionIdentity: sessionB, backendGeneration: 1)
+        XCTAssertThrowsError(try session.claim(backend: foreignBackend)) { error in
+            XCTAssertEqual(error as? AVPlayerItemCoordinatorFailure, .staleIdentity)
+        }
+
+        // Valid same-session claim succeeds and exposes the canonical driver.
+        let backendA1 = PlaybackBackendIdentity(sessionIdentity: sessionA, backendGeneration: 1)
+        let lease = try session.claim(backend: backendA1)
+        XCTAssertEqual(lease.backend, backendA1)
+        XCTAssertTrue((lease.driver as AnyObject) === driver)
+
+        // Duplicate claim (same or successor backend generation) is denied.
+        XCTAssertThrowsError(try session.claim(backend: backendA1)) { error in
+            XCTAssertEqual(error as? AVPlayerItemCoordinatorFailure, .staleIdentity)
+        }
+        let backendA2 = PlaybackBackendIdentity(sessionIdentity: sessionA, backendGeneration: 2)
+        XCTAssertThrowsError(try session.claim(backend: backendA2)) { error in
+            XCTAssertEqual(error as? AVPlayerItemCoordinatorFailure, .staleIdentity)
         }
     }
-    func play(channelID: String = "native-fixture", observingMediaInformation: Bool = false, managed: Bool = false) {
-        spawn {
-            let request = PlaybackRequest(sourceProfileID: UUID(), channelID: channelID,
-                streamURL: NativeFixtureFactory.rootURL, title: "Native fixture",
-                explicitExpiry: managed ? Date().addingTimeInterval(3_600) : nil)
-            if observingMediaInformation {
-                await self.controller.play(request) { await self.observeMetadata() }
-            } else {
-                await self.controller.play(request)
-            }
+
+    func testNativeHLSPlaybackBackendPrepareDeniesGeneratedAndMissingProxyRoutes() async throws {
+        try await NativeAdapterFixture.withFixture { fixture in
+            let gate = fixture.hold(.probe)
+            fixture.play(channelID: "route-denial")
+            try await fixture.until { gate.entered }
+            let invocation = try fixture.prepareInvocation()
+
+            let url = URL(string: "https://native-route-denial.invalid/master.m3u8")!
+            let owner = try PlaybackSourceOwner(ticket: invocation.ticket, lifecycle: invocation.outputLifecycleEpoch)
+            let context = try PlaybackSourceContext(requestID: owner.backendIdentity.sessionIdentity.requestID,
+                sourceProfileID: UUID(), channelID: "route-denial", entryURL: url).bound(to: owner)
+            let source = ResolvedPlaybackSource(context: context, responseURL: url, generation: 1, topology: .media(Data([0x47])))
+            let facts = HLSCompatibilityFacts(source: source, media: [
+                HLSMediaFacts(url: url, container: .mpegTS, video: nil, audio: [], hasUnsupportedTracks: false)
+            ], complete: true, inspectedBytes: 1)
+            let resolver = URLSessionPlaybackSourceResolver(transport: SourceTestTransport(responses: [:]))
+
+            // 1. .generated transport is denied with .unsupportedMedia without installing into driver.
+            let generatedPlan = HLSPlaybackPlan(owner: owner, resolutionGeneration: 1, transport: .generated,
+                video: .remux, audio: .compatibleAAC, selectedServiceURL: url, formatFingerprint: facts.formatFingerprint)
+            let generatedOwned = HLSOwnedSourcePlan(source: source, facts: facts, plan: generatedPlan, resolver: resolver,
+                sourceCharge: try HLSApplicationLifetimeCharge(bytes: HLSPreflightMemoryLimits.sourceRetention),
+                factsCharge: try HLSApplicationLifetimeCharge(bytes: HLSPreflightMemoryLimits.factsRetention))
+            let generatedCoordinator = try NativeHLSItemCoordinator(driver: fixture.driver, inspector: fixture.inspector,
+                owned: generatedOwned, invocation: invocation, metadataChanged: { _ in }, failure: { _, _ in })
+            let generatedBackend = NativeHLSPlaybackBackend(owned: generatedOwned, coordinator: generatedCoordinator,
+                proxy: nil, lifecycle: invocation.outputLifecycleEpoch)
+            do {
+                try await generatedBackend.prepare()
+                XCTFail("Generated transport must be denied by NativeHLSPlaybackBackend.prepare()")
+            } catch { XCTAssertEqual(error as? HLSSourceError, .unsupportedMedia) }
+            XCTAssertEqual(fixture.driver.installs, 0)
+            _ = await generatedBackend.retire()
+
+            // 2. .proxy transport with nil proxy is denied with .invalidURL without installing into driver.
+            let proxyPlan = HLSPlaybackPlan(owner: owner, resolutionGeneration: 1, transport: .proxy,
+                video: .source, audio: .source, selectedServiceURL: nil, formatFingerprint: facts.formatFingerprint)
+            let proxyOwned = HLSOwnedSourcePlan(source: source, facts: facts, plan: proxyPlan, resolver: resolver,
+                sourceCharge: try HLSApplicationLifetimeCharge(bytes: HLSPreflightMemoryLimits.sourceRetention),
+                factsCharge: try HLSApplicationLifetimeCharge(bytes: HLSPreflightMemoryLimits.factsRetention))
+            let proxyCoordinator = try NativeHLSItemCoordinator(driver: fixture.driver, inspector: fixture.inspector,
+                owned: proxyOwned, invocation: invocation, metadataChanged: { _ in }, failure: { _, _ in })
+            let proxyBackend = NativeHLSPlaybackBackend(owned: proxyOwned, coordinator: proxyCoordinator,
+                proxy: nil, lifecycle: invocation.outputLifecycleEpoch)
+            do {
+                try await proxyBackend.prepare()
+                XCTFail("Proxy transport without a live proxy session must be denied with .invalidURL")
+            } catch { XCTAssertEqual(error as? HLSSourceError, .invalidURL) }
+            XCTAssertEqual(fixture.driver.installs, 0)
+            _ = await proxyBackend.retire()
         }
     }
-    func hold(_ phase: Phase, respondsToCancellation: Bool = false) -> NativeFixtureGate {
-        let gate = NativeFixtureGate(respondsToCancellation: respondsToCancellation); gates.append(gate)
-        switch phase {
-        case .probe: probe.gate = gate
-        case .capabilities: probe.capabilitiesGate = gate
-        case .ready: driver.readyGate = gate
-        case .preroll: driver.prerollGate = gate
-        case .tracks: driver.tracksGate = gate
-        case .format: inspector.gate = gate
-        }
-        return gate
-    }
-    func until(_ predicate: @MainActor () -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(5)
-        while !predicate(), ContinuousClock.now < deadline {
-            if let manualClock, case .pending(let pending) = registry.outputRouteObservationSnapshot(),
-               let observation = pending.ticket, let stability = try registry.armOutputRouteStability(observation: observation) {
-                manualClock.set(max(manualClock.nowNanoseconds, stability.deadlineInstant))
-            }
-            try await Task.sleep(for: .milliseconds(5))
-        }
-        guard predicate() else {
-            XCTFail("Native fixture timed out at \(PlaybackDiagnosticTracker.shared.current): \(String(describing: registry.outputResourceContextSnapshot()))")
-            throw HLSSourceError.deadline
-        }
-    }
-}
 
-@MainActor
-private final class NativeSystemDriverWeakObservation {
-    weak var value: SystemAVPlayerDriver?
-    init(_ value: SystemAVPlayerDriver?) { self.value = value }
-}
-
-private final class NativeTimingWakeCounter: @unchecked Sendable {
-    private let lock = NSLock()
-    private var value = 0
-    var count: Int { lock.withLock { value } }
-    func record() { lock.withLock { value += 1 } }
-}
-
-private final class NativeSystemCancellationFactory: PlaybackBackendFactory, @unchecked Sendable {
-    private let factory: SystemPlaybackBackendFactory
-    private let lock = NSLock()
-    private weak var storedBackend: HLSAVPlayerPlaybackBackend?
-    var backend: HLSAVPlayerPlaybackBackend? { lock.withLock { storedBackend } }
-    init(factory: SystemPlaybackBackendFactory) { self.factory = factory }
-    func makeBackend(kind: PlaybackBackendKind, identity: PlaybackBackendIdentity, tuning: PlaybackTuning,
-                     channelID: String, url: URL,
-                     eventSink: @escaping @Sendable (PlaybackPipelineEvent) -> Void) async throws -> any PlaybackBackend {
-        try await makeBackend(kind: kind, identity: identity, tuning: tuning, channelID: channelID,
-            url: url, sourceContext: nil, eventSink: eventSink)
-    }
-    func makeBackend(kind: PlaybackBackendKind, identity: PlaybackBackendIdentity, tuning: PlaybackTuning,
-                     channelID: String, url: URL, sourceContext: PlaybackSourceContext?,
-                     eventSink: @escaping @Sendable (PlaybackPipelineEvent) -> Void) async throws -> any PlaybackBackend {
-        let backend = try await factory.makeBackend(kind: kind, identity: identity, tuning: tuning,
-            channelID: channelID, url: url, sourceContext: sourceContext, eventSink: eventSink)
-        lock.withLock { storedBackend = backend as? HLSAVPlayerPlaybackBackend }
-        return backend
-    }
-}
-
-private final class NativeFixtureGate: @unchecked Sendable {
-    private let lock = NSLock()
-    private var open = false, enteredValue = false
-    private var waiters: [CheckedContinuation<Void, Never>] = []
-    private let respondsToCancellation: Bool
-    private var cancellationObservedValue = false
-    init(respondsToCancellation: Bool = false) { self.respondsToCancellation = respondsToCancellation }
-    var entered: Bool { lock.withLock { enteredValue } }
-    var cancellationObserved: Bool { lock.withLock { cancellationObservedValue } }
-    func wait() async {
-        await withTaskCancellationHandler {
-            await waitForRelease()
-        } onCancel: {
-            guard respondsToCancellation else { return }
-            lock.withLock { cancellationObservedValue = true }
-            release()
-        }
-    }
-    private func waitForRelease() async {
-        await withCheckedContinuation { continuation in
-            let immediate = lock.withLock { () -> Bool in
-                enteredValue = true
-                if open { return true }
-                precondition(waiters.count < 4)
-                waiters.append(continuation); return false
-            }
-            if immediate { continuation.resume() }
-        }
-    }
-    func release() {
-        let values = lock.withLock { let values = waiters; waiters.removeAll(); open = true; return values }
-        values.forEach { $0.resume() }
-    }
-}
-
-@MainActor
-private final class NativeFixtureFactory: PlaybackBackendFactory, @unchecked Sendable {
-    nonisolated static let rootURL = URL(string: "https://native-fixture.invalid/master")!
-    var backend: HLSAVPlayerPlaybackBackend?
-    var eventSink: (@Sendable (PlaybackPipelineEvent) -> Void)?
-    let resolverCapture = NativeFixtureResolverCapture()
-    var resolver: URLSessionPlaybackSourceResolver? { resolverCapture.current }
-    private let driver: NativeFixtureDriver
-    private let inspector: NativeFixtureInspector
-    private let probe: NativeFixtureProbe
-    private let generated: Bool
-    private let singleMedia: Bool
-    private let metrics: PlaybackMetrics?
-    let retry = NativeRetryRecorder()
-    init(driver: NativeFixtureDriver, inspector: NativeFixtureInspector, probe: NativeFixtureProbe, generated: Bool, singleMedia: Bool, metrics: PlaybackMetrics?) {
-        self.driver = driver; self.inspector = inspector; self.probe = probe; self.generated = generated; self.singleMedia = singleMedia; self.metrics = metrics
-    }
-    nonisolated func makeBackend(kind: PlaybackBackendKind, identity: PlaybackBackendIdentity, tuning: PlaybackTuning,
-        channelID: String, url: URL, eventSink: @escaping @Sendable (PlaybackPipelineEvent) -> Void) async throws -> any PlaybackBackend {
-        throw HLSSourceError.unboundOwner
-    }
-    func makeBackend(kind: PlaybackBackendKind, identity: PlaybackBackendIdentity, tuning: PlaybackTuning,
-        channelID: String, url: URL, sourceContext: PlaybackSourceContext?,
-        eventSink: @escaping @Sendable (PlaybackPipelineEvent) -> Void) async throws -> any PlaybackBackend {
-        let context = try XCTUnwrap(sourceContext)
-        self.eventSink = eventSink
-        let media = URL(string: "https://native-fixture.invalid/media")!
-        let alternate = URL(string: "https://native-fixture.invalid/alternate")!
-        let root = generated || singleMedia ? "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\nsegment.ts\n" :
-            "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000\nmedia\n#EXT-X-STREAM-INF:BANDWIDTH=1000000\nalternate\n"
-        let transport = SourceTestTransport(responses: [url: .init(responseURL: url, data: Data(root.utf8)),
-            media: .init(responseURL: media, data: Data("#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\nsegment.ts\n".utf8)),
-            alternate: .init(responseURL: alternate, data: Data("#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\nsegment.ts\n".utf8))])
-        var dependencies = HLSNativeSourceDependencies(context: context)
-        dependencies.makeResolver = { [resolverCapture] in
-            let resolver = URLSessionPlaybackSourceResolver(transport: transport)
-            resolverCapture.record(resolver)
-            return resolver
-        }
-        dependencies.probe = probe
-        dependencies.makeInspector = { [inspector] _ in inspector }
-        if generated {
-            dependencies.capabilities = { [probe] _, _ in
-                await probe.capabilitiesGate?.wait()
-                return .init(videoProfiles: [.h264: [100]], compressedAudioCodecs: [.ac3],
-                    compressedAudioAdmissionCandidates: [.init(codec: .ac3, profile: 8, sampleRate: 48_000,
-                        channelCount: 6, channelMask: 0x3F, decoderConfiguration: Data(),
-                        outputRouteIdentifier: "bounded-fixture-candidate", requiresAACCompatibilityRendition: false)], supportsGenerated: true)
-            }
-        } else { dependencies.capabilities = { [probe] _, _ in
-            await probe.capabilitiesGate?.wait()
-            return NativeFixtureProbe.capabilities
-        } }
-        let lease = try HomePodAVPlayerSession(identity: identity.sessionIdentity, driver: driver).claim(backend: identity)
-        let slot = ControlTaskRegistry.BackendPublicationReplacementAuthoritySlot()
-        let backend = HLSAVPlayerPlaybackBackend(identity: identity,
-            bundleBuilder: try SystemHLSOutputItemBundleBuilder(validating: url),
-            // The controller commits a mountable presentation before activation.
-            // This inert shell is never played; the injected driver still owns
-            // all lifecycle, authority and media-clock observations under test.
-            presentationContext: AVPlayerPresentationContext(player: AVPlayer()), metrics: metrics,
-            coordinatorFactory: { _ in throw HLSSourceError.unsupportedMedia }, replacementSlot: slot)
-        backend.configureSourceRouting(dependencies: dependencies, sessionLease: lease,
-            builderFactory: { [retry] _, owned in
-                guard let owned else { throw HLSSourceError.unboundOwner }
-                return NativeRetryBuilder(owned: owned, recorder: retry)
-            }, eventSink: eventSink)
-        self.backend = backend
-        return backend
-    }
-}
-
-private final class NativeFixtureResolverCapture: @unchecked Sendable {
-    private let lock = NSLock()
-    private var value: URLSessionPlaybackSourceResolver?
-    var current: URLSessionPlaybackSourceResolver? { lock.withLock { value } }
-    func record(_ resolver: URLSessionPlaybackSourceResolver) { lock.withLock { value = resolver } }
-}
-
-private final class NativeFixtureProbe: HLSCompatibilityProbing, @unchecked Sendable {
-    var audioOnly = false
-    private let lock = NSLock()
-    private var gateValue: NativeFixtureGate?
-    private var capabilitiesGateValue: NativeFixtureGate?
-    private var lastSourceValue: ResolvedPlaybackSource?
-    var lastSource: ResolvedPlaybackSource? { lock.withLock { lastSourceValue } }
-    private var generatedValue = false
-    private var failUnsupportedValue = false, unknownScanValue = false, observedDiagnosticValue = false
-    private weak var lastDiagnostic: HLSPreparationDiagnostics?
-    var failUnsupported: Bool { get { lock.withLock { failUnsupportedValue } } set { lock.withLock { failUnsupportedValue = newValue } } }
-    var unknownScan: Bool { get { lock.withLock { unknownScanValue } } set { lock.withLock { unknownScanValue = newValue } } }
-    var observedDiagnostic: Bool { lock.withLock { observedDiagnosticValue } }
-    var diagnosticAlive: Bool { lock.withLock { lastDiagnostic != nil } }
-    var generated: Bool { get { lock.withLock { generatedValue } } set { lock.withLock { generatedValue = newValue } } }
-    var gate: NativeFixtureGate? { get { lock.withLock { gateValue } } set { lock.withLock { gateValue = newValue } } }
-    var capabilitiesGate: NativeFixtureGate? { get { lock.withLock { capabilitiesGateValue } } set { lock.withLock { capabilitiesGateValue = newValue } } }
-    static func video(width: Int32 = 1_920, rate: MediaRational? = MediaRational(num: 25, den: 1),
-        sequenceRate: MediaRational? = MediaRational(num: 25, den: 1), scan: HLSScanEvidence = .progressive) -> HLSVideoFacts {
-        .init(codec: .h264, profile: 100, scan: scan, parameterSetsValidated: true,
-            configurationFingerprint: Data([UInt8(width == 1_920 ? 1 : 2)]), width: width, height: width == 1_920 ? 1_080 : 720,
-            chromaFormat: 1, bitDepth: 8, level: 40, parserProgressiveFrames: 2, compatibilityFlags: 0,
-            tier: .main, frameRate: rate, explicitSequenceFrameRate: sequenceRate, videoRange: .sdr,
-            colorPrimaries: .bt709, colorTransfer: .bt709, colorMatrix: .bt709, sampleEntry: "avc1")
-    }
-    static let audio = HLSSourceAudioFacts(codec: .aac, profile: 1, sampleRate: 48_000, channelCount: 2,
-        channelMask: 3, decoderConfiguration: Data([0x11, 0x90]), priming: .notSignaledPreserveTimestamps,
-        service: .independentMain, formatValidated: true)
-    static var capabilities: HLSOutputCapabilities {
-        .init(videoProfiles: [.h264: [100]], videoFormats: [.init(codec: .h264, profiles: [100], maximumLevel: 52,
-            maximumWidth: 1_920, maximumHeight: 1_080, maximumFrameRate: MediaRational(num: 60, den: 1)!,
-            bitDepths: [8], chromaFormats: [1], tiers: [.main], videoRanges: [.sdr])], nativeAudioCodecs: [.aac], supportsGenerated: true)
-    }
-    func inspect(_ source: ResolvedPlaybackSource) async throws -> HLSCompatibilityFacts {
-        let diagnostic = HLSPreparationDiagnostics.current
-        lock.withLock { lastSourceValue = source; lastDiagnostic = diagnostic; observedDiagnosticValue = observedDiagnosticValue || diagnostic != nil }
-        await gate?.wait()
-        if failUnsupported { throw HLSSourceError.unsupportedMedia }
-        guard case let .hls(graph) = source.topology else { throw HLSSourceError.unsupportedMedia }
-        let audio = generated ? HLSSourceAudioFacts(codec: .ac3, profile: 8, sampleRate: 48_000, channelCount: 6,
-            channelMask: 0x3F, priming: .notSignaledPreserveTimestamps, service: .independentMain, formatValidated: true) : Self.audio
-        let media = graph.orderedDocuments.filter { $0.kind == .media }.map {
-            HLSMediaFacts(url: $0.responseURL, container: .mpegTS, video: audioOnly ? nil : Self.video(width: $0.responseURL.path == "/alternate" ? 1_280 : 1_920,
-                scan: unknownScan ? .unknown : .progressive), audio: [audio], hasUnsupportedTracks: false)
-        }
-        return .init(source: source, media: media, complete: true, inspectedBytes: 188)
-    }
-}
-
-@MainActor
-private final class NativeFixtureInspector: NativeHLSAssetInspecting {
-    private let driver: NativeFixtureDriver
-    var gate: NativeFixtureGate?
-    var reads = 0, useAlternate = false, rejectFormat = false, missingExpectedAudio = false
-    var audioOnly = false
-    var failUnsupported = false, observedPreparationDiagnostic = false
-    var preflightDiagnosticAlive: (() -> Bool)?
-    var retainedPreflightDiagnosticAtEntry = false
-    var duration: ExactMediaTime?
-    init(driver: NativeFixtureDriver) { self.driver = driver }
-    func snapshot(item: AVPlayerItemInstanceIdentity, source: HLSOwnedSourcePlan) async throws -> NativeHLSSelectionSnapshot {
-        reads += 1
-        observedPreparationDiagnostic = observedPreparationDiagnostic || HLSPreparationDiagnostics.current != nil
-        retainedPreflightDiagnosticAtEntry = retainedPreflightDiagnosticAtEntry || preflightDiagnosticAlive?() == true
-        if failUnsupported { throw HLSSourceError.unsupportedMedia }
-        let physical = try XCTUnwrap(driver.physical), selection = driver.selectionRevision
-        await gate?.wait()
-        guard source.isCurrent, driver.currentItemIdentity == item, driver.physical === physical,
-              driver.selectionRevision == selection else { throw AVPlayerItemCoordinatorFailure.selectionChanged }
-        guard !rejectFormat, !missingExpectedAudio else { throw HLSSourceError.incompleteEvidence }
-        return try .init(item: item, physicalItem: ObjectIdentifier(physical), audioSelection: ObjectIdentifier(driver.selectedAudio),
-            video: audioOnly ? nil : NativeFixtureProbe.video(width: useAlternate ? 1_280 : 1_920), audio: NativeFixtureProbe.audio,
-            audioConfigurationDigest: Data([1]), observedFrameRate: 25, sourceOwner: source,
-            retention: HLSApplicationLifetimeCharge(bytes: 8 * 1_024), duration: duration)
-    }
-}
-
-@MainActor
-private final class NativeFixtureDriver: AVPlayerDriving {
-    var disconnectedFromSystemAudio = true
-    var rate: Float = 0
-    var timeControlStatus: AVPlayer.TimeControlStatus = .paused
-    var currentItemIdentity: AVPlayerItemInstanceIdentity?
-    var physical: NSObject?
-    var selectedAudio = NSObject()
-    var readyGate: NativeFixtureGate?, prerollGate: NativeFixtureGate?, tracksGate: NativeFixtureGate?, connectionGate: NativeFixtureGate?
-    var installs = 0, prerolls = 0, plays = 0, joins = 0, selectionRevision = 0
-    var trackWaits = 0, seekNativeCalls = 0
-    var omitPausedTime = false
-    var naturalEndObservations = 0, explicitEndMutations = 0
-    var failReady = false
-    var lastPositiveInvocation: ControlTaskRegistry.BackendPositiveRateInvocation?
-    var quantumUpdateRejections = 0, quantumUpdates = 0
-    var terminalQuantumUpdateRejection = false
-    var beforeQuantumUpdate: (() -> Void)?
-    private var clock = ExactMediaTime(value: 0, timescale: 1)
-    func advanceMedia(to time: ExactMediaTime) { clock = time }
-    func install(url: URL, identity: AVPlayerItemInstanceIdentity) throws { throw HLSSourceError.unboundOwner }
-    func install(url: URL, identity: AVPlayerItemInstanceIdentity, admission: AVPlayerInstallationMutation) throws {
-        guard try admission({ currentItemIdentity = identity; physical = NSObject(); installs += 1 }) else { throw AVPlayerItemCoordinatorFailure.staleIdentity }
-    }
-    func setDisconnectedFromSystemAudio(_ disconnected: Bool, item: AVPlayerItemInstanceIdentity) async throws(AVPlayerItemCoordinatorFailure) {
-        if !disconnected { await connectionGate?.wait() }
-        guard item == currentItemIdentity else { throw .staleIdentity }
-        disconnectedFromSystemAudio = disconnected
-    }
-    func waitUntilReady(item: AVPlayerItemInstanceIdentity) async throws -> AVPlayerItemInstanceIdentity {
-        await readyGate?.wait()
-        if failReady { throw HLSSourceError.network }
-        return item
-    }
-    func primeMediaData(item: AVPlayerItemInstanceIdentity) async throws { prerolls += 1; await prerollGate?.wait() }
-    func waitForNativeTracks(item: AVPlayerItemInstanceIdentity) async throws {
-        trackWaits += 1
-        await tracksGate?.wait()
-        guard currentItemIdentity == item else { throw AVPlayerItemCoordinatorFailure.staleIdentity }
-    }
-    func joinNativeCallbackTails() async { joins += 1 }
-    func seekNative(to time: ExactMediaTime, item: AVPlayerItemInstanceIdentity) async throws -> ExactMediaTime {
-        seekNativeCalls += 1; clock = time; return time
-    }
-    func reservePausedResumeCallbacks(item: AVPlayerItemInstanceIdentity) throws {}
-    func play(invocation: ControlTaskRegistry.BackendPositiveRateInvocation, item: AVPlayerItemInstanceIdentity) async throws {
-        guard invocation.revalidateCurrentAuthority(), currentItemIdentity == item else { throw AVPlayerItemCoordinatorFailure.staleIdentity }
-        lastPositiveInvocation = invocation
-        rate = 1; timeControlStatus = .playing; plays += 1
-    }
-    func playbackClockObservation(item: AVPlayerItemInstanceIdentity) -> AVPlayerPlaybackClockObservation { item == currentItemIdentity ? .currentItem(clock) : .staleItem }
-    func pausedTime(item: AVPlayerItemInstanceIdentity) -> ExactMediaTime? {
-        omitPausedTime ? nil : (item == currentItemIdentity ? clock : nil)
-    }
-    func pausedItemObjectIdentity(item: AVPlayerItemInstanceIdentity) -> ObjectIdentifier? { item == currentItemIdentity ? physical.map(ObjectIdentifier.init) : nil }
-    func cancelPendingPrerolls(item: AVPlayerItemInstanceIdentity) {}
-    func pause(item: AVPlayerItemInstanceIdentity) { if currentItemIdentity == item { rate = 0; timeControlStatus = .paused } }
-    func waitUntilPaused(item: AVPlayerItemInstanceIdentity) async throws {}
-    func directState(item: AVPlayerItemInstanceIdentity) async throws(AVPlayerItemCoordinatorFailure) -> AVPlayerDirectState {
-        guard currentItemIdentity == item else { throw .staleIdentity }
-        return .init(item: item, rate: rate, timeControlStatus: timeControlStatus)
-    }
-    func replaceCurrentItemWithNil(item: AVPlayerItemInstanceIdentity) { if currentItemIdentity == item { currentItemIdentity = nil; physical = nil } }
-    func removeObservers(item: AVPlayerItemInstanceIdentity) {}
-    func constrainPlaybackEnd(to time: ExactMediaTime, item: AVPlayerItemInstanceIdentity) throws { explicitEndMutations += 1 }
-    func observeNaturalPlaybackEnd(expected time: ExactMediaTime, presentationQuantum: NativeHLSFinalPresentationQuantum?, item: AVPlayerItemInstanceIdentity) throws {
-        guard currentItemIdentity == item, time.value > 0 else { throw AVPlayerItemCoordinatorFailure.invalidTimeline }
-        naturalEndObservations += 1
-    }
-    func updateNaturalPlaybackEndQuantum(_ quantum: NativeHLSFinalPresentationQuantum?, item: AVPlayerItemInstanceIdentity) throws {
-        beforeQuantumUpdate?(); quantumUpdates += 1
-        if quantumUpdateRejections > 0 {
-            quantumUpdateRejections -= 1
-            if terminalQuantumUpdateRejection { throw AVPlayerItemCoordinatorFailure.selectionChanged }
-            throw NativeHLSQuantumRevisionSuperseded()
-        }
-    }
-    func installNaturalEndTerminalHandler(item: AVPlayerItemInstanceIdentity, handler: @escaping @MainActor @Sendable (AVPlayerNaturalEndTerminalCapability, AVPlayerItemInstanceIdentity) -> Void) throws {}
-    func consumeNaturalEndTerminal(_ capability: AVPlayerNaturalEndTerminalCapability, item: AVPlayerItemInstanceIdentity) -> AVPlayerNaturalEndTerminalResult? { nil }
-    func installTimeControlStatusRelay(item: AVPlayerItemInstanceIdentity, activation: ActivationEpoch, handler: @escaping @MainActor @Sendable (AVPlayer.TimeControlStatus, AVPlayerItemInstanceIdentity, ActivationEpoch) -> Void) throws {}
-    func installAccessLogURIObservation(item: AVPlayerItemInstanceIdentity, classify: @escaping @Sendable (URL) -> AccessLogURIClassification, handler: @escaping @MainActor @Sendable (AccessLogURIClassification, AVPlayerItemInstanceIdentity) -> Void) throws {}
-    func preparationFenceReached(_ fence: AVPlayerPreparationFence, item: AVPlayerItemInstanceIdentity) {}
-    func seek(to time: ExactMediaTime, item: AVPlayerItemInstanceIdentity, playhead: PreparedPlayheadIdentity) async throws -> AVPlayerSeekReceipt { throw HLSSourceError.unsupportedMedia }
-    func waitForLoadedTimeRanges(item: AVPlayerItemInstanceIdentity, playhead: PreparedPlayheadIdentity, covering requested: ExactMediaInterval) async throws -> AVPlayerLoadedRangeReceipt { throw HLSSourceError.unsupportedMedia }
-    func preroll(item: AVPlayerItemInstanceIdentity, playhead: PreparedPlayheadIdentity) async throws -> AVPlayerPrerollReceipt { throw HLSSourceError.unsupportedMedia }
-}
-
-private final class NativeRetryRecorder: @unchecked Sendable {
-    private let lock = NSLock()
-    private var decisionsValue: [HLSAudioDecision] = [], acceptedValue: [Bool] = []
-    private var retiredValue = 0
-    private var owner: HLSOwnedSourcePlan?
-    private var gate: NativeFixtureGate?
-    var decisions: [HLSAudioDecision] { lock.withLock { decisionsValue } }
-    var accepted: [Bool] { lock.withLock { acceptedValue } }
-    var retired: Int { lock.withLock { retiredValue } }
-    var firstOwner: HLSOwnedSourcePlan? { lock.withLock { owner } }
-    var retirementGate: NativeFixtureGate? { get { lock.withLock { gate } } set { lock.withLock { gate = newValue } } }
-    func record(_ source: HLSOwnedSourcePlan) {
-        lock.withLock { precondition(decisionsValue.count < 3); decisionsValue.append(source.plan.audio); if owner == nil { owner = source } }
-    }
-    func reject(_ source: HLSOwnedSourcePlan) {
-        let accepted = source.requestCompatibleAudioGeneration()
-        lock.withLock { precondition(acceptedValue.count < 3); acceptedValue.append(accepted) }
-    }
-    func retire() async -> Bool {
-        await retirementGate?.wait()
-        lock.withLock { retiredValue += 1 }
-        return true
-    }
-}
-private struct NativeRetryBuilder: HLSOutputItemBundleBuilding {
-    let owned: HLSOwnedSourcePlan
-    let recorder: NativeRetryRecorder
-    func makeBundle(invocation: ControlTaskRegistry.BackendPrepareInvocation) async throws -> HLSOutputItemBundle {
-        recorder.record(owned)
-        return HLSOutputItemBundle(startProducer: {
-            recorder.reject(owned)
-            throw HLSSourceError.unsupportedMedia
-        }, retireProducer: { await recorder.retire() })
-    }
 }

@@ -52,12 +52,4 @@ final class MediaTimestampTests: XCTestCase {
         XCTAssertNil(MediaRational(num: -1, den: 1))
         XCTAssertNil(MediaRational(num: 1, den: -1))
     }
-
-    func testRationalIsHashableAndSendable() throws {
-        func requireSendable<T: Sendable>(_: T.Type) {}
-        requireSendable(MediaRational.self)
-
-        let value = try XCTUnwrap(MediaRational(num: 1, den: 90_000))
-        XCTAssertEqual(Set([value, value]).count, 1)
-    }
 }

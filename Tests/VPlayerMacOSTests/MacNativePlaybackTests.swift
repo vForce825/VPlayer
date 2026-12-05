@@ -27,11 +27,35 @@ final class MacNativePlaybackTests: XCTestCase {
     func testHLSPlaybackUsesSharedNativeDemuxPipeline() async throws {
         try await verifyPlayback(path: "hls/master.m3u8", interlaced: false, exercisesPause: false)
     }
+
+    private func ensureFixtureAvailable(at url: URL) async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.waitsForConnectivity = false
+        configuration.timeoutIntervalForRequest = 1
+        configuration.timeoutIntervalForResource = 1
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        var request = URLRequest(url: url)
+        request.httpMethod = "HEAD"
+        request.timeoutInterval = 1
+        do {
+            let (_, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+                throw XCTSkip("本地 macOS 播放夹具不可用（\(url.lastPathComponent)），跳过需要外部夹具服务器的原生播放验收。")
+            }
+        } catch let skip as XCTSkip {
+            throw skip
+        } catch {
+            throw XCTSkip("本地 macOS 播放夹具服务器未运行（需启动 Scripts/Support/macos-fixture-server.py 或设置 VPLAYER_MACOS_FIXTURE_BASE_URL）。")
+        }
+    }
+
     private func verifyPlayback(path: String, interlaced: Bool, exercisesPause: Bool = true, exercisesPictureInPicture: Bool = false,
         pauseDuration: Duration = .zero) async throws {
-        _ = NSApplication.shared
         let base = ProcessInfo.processInfo.environment["VPLAYER_MACOS_FIXTURE_BASE_URL"] ?? "http://127.0.0.1:18765/"
         let url = try XCTUnwrap(URL(string: base)?.appendingPathComponent(path))
+        try await ensureFixtureAvailable(at: url)
+        _ = NSApplication.shared
         let engine = PlaybackController()
         let channel = Channel(sourceProfileID: UUID(), displayName: "本地播放验收", streamURL: url,
             tvgID: nil, tvgName: nil, logoURL: nil, groupTitle: nil, attributes: [:], order: 0)

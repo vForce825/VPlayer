@@ -46,6 +46,16 @@ final class ChannelLogoCache {
 
     private var inFlight: [URL: LogoRequest] = [:]
 
+    #if DEBUG
+    func inFlightWaiterCountForTesting(for url: URL) -> Int {
+        inFlight[url]?.waiters.count ?? 0
+    }
+
+    func inFlightLoadTaskForTesting(for url: URL) -> Task<Void, Never>? {
+        inFlight[url]?.task
+    }
+    #endif
+
     init(
         dataLoader: any ChannelLogoDataLoading = LiveChannelLogoDataLoader.makeFastFail(),
         imageDecoder: any ChannelLogoImageDecoding = ChannelLogoImageDecoder(),

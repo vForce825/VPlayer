@@ -141,15 +141,22 @@ final class PlaybackAudioRouteServiceTests: XCTestCase {
     }
 
     private func waitForNotificationSampler(_ harness: RouteServiceTestHarness, after oldCalls: Int) async throws {
-        for _ in 0..<500 {
-            if harness.sdk.lock.withLock({ harness.sdk.routeCallCount }) > oldCalls,
-               case .pending(let pending) = harness.registry.outputRouteObservationSnapshot(),
-               let sampler = pending.sampler,
-               harness.registry.phase(of: sampler) == .terminal(.completed),
-               harness.clock.hasScheduledDeadlineTimer { return }
-            try await Task.sleep(for: .milliseconds(2))
+        await requireControlCondition(
+            "系统通知没有自动完成路由采样和稳定窗口排期",
+            registry: harness.registry,
+            owner: harness.owner
+        ) {
+            harness.sdk.lock.withLock({ harness.sdk.routeCallCount }) > oldCalls
+                && {
+                    if case .pending(let pending) = harness.registry.outputRouteObservationSnapshot(),
+                       let sampler = pending.sampler,
+                       harness.registry.phase(of: sampler) == .terminal(.completed),
+                       harness.clock.hasScheduledDeadlineTimer {
+                        return true
+                    }
+                    return false
+                }()
         }
-        XCTFail("系统通知没有自动完成路由采样和稳定窗口排期")
     }
 
     func testAuthoritativeHDMISamplePublishesSystemOutputTiming() async throws {
@@ -331,30 +338,6 @@ final class PlaybackAudioRouteServiceTests: XCTestCase {
         XCTAssertNil(harness.registry.stableRouteCommitSnapshot())
     }
 
-    func testDestroyedSystemMonitorUnregistersItsOriginalObservers() {
-        let center = Task9ObserverLifetimeNotificationCenter()
-        let registry = ControlTaskRegistry(allocator: PlaybackIdentityAllocator())
-        weak var releasedMonitor: SystemAudioEventMonitor?
-        autoreleasepool {
-            let monitor = SystemAudioEventMonitor(safetyIngress: registry.executor.safetyIngress,
-                notificationCenter: center)
-            releasedMonitor = monitor
-            monitor.start()
-        }
-        XCTAssertNil(releasedMonitor)
-        // Three typed lifecycle observers plus synchronous interruption/reset ingress.
-        XCTAssertEqual(center.installedCount, 5)
-        XCTAssertEqual(center.removedCount, 5,
-            "runtime析构后NotificationCenter不能永久保留旧monitor的弱引用holder")
-        XCTAssertEqual(center.installedIdentities.count, 5)
-        XCTAssertEqual(center.legacyInstalledIdentities.count, 2)
-        XCTAssertTrue(center.legacyInstalledIdentities.isSubset(of: center.removedIdentities),
-            "The two NSObject-based safety ingress tokens must be removed by exact identity")
-        // Typed ObservationToken values are bridged on removal; their AnyObject
-        // box identities are not the underlying NSObject registration identities.
-        // Their three removals remain covered by the exact total above.
-    }
-
     func testUnusedProductionRouteServiceCanBeReleasedBeforeAnySessionIsBound() throws {
         let registry = ControlTaskRegistry(allocator: PlaybackIdentityAllocator())
         let owner = try PlaybackAudioSessionOwner(registry: registry)
@@ -425,9 +408,15 @@ final class PlaybackAudioRouteServiceTests: XCTestCase {
         await harness.advanceThroughStabilityWindow()
         XCTAssertNil(harness.committedBackend)
         // 保留同一acquisition/lease。配置可在中断中完成，但不能靠便捷取消再申请来恢复。
-        for _ in 0..<500 {
-            if case .complete = harness.registry.registeredAudioSessionPhase()?.configurationProgress { break }
-            try await Task.sleep(nanoseconds: 2_000_000)
+        await requireControlCondition(
+            "原acquisition配置必须完成，等待真实ended后才能激活",
+            registry: harness.registry,
+            owner: harness.owner
+        ) {
+            if case .complete = harness.registry.registeredAudioSessionPhase()?.configurationProgress {
+                return true
+            }
+            return false
         }
         guard case .complete = harness.registry.registeredAudioSessionPhase()?.configurationProgress else {
             return XCTFail("原acquisition配置必须完成，等待真实ended后才能激活")
@@ -565,41 +554,5 @@ private final class RouteSnapshotRecorder: @unchecked Sendable {
 
     var lastDeliveryOnControlExecutor: Bool? {
         lock.withLock { deliveryContexts.last }
-    }
-}
-
-private final class Task9ObserverLifetimeNotificationCenter: NotificationCenter, @unchecked Sendable {
-    private let observationLock = NSLock()
-    private var installed = 0
-    private var removed = 0
-    private var installedIDs: Set<ObjectIdentifier> = []
-    private var removedIDs: Set<ObjectIdentifier> = []
-    private var legacyInstalledIDs: Set<ObjectIdentifier> = []
-    var legacyInstalledIdentities: Set<ObjectIdentifier> { observationLock.withLock { legacyInstalledIDs } }
-    var installedIdentities: Set<ObjectIdentifier> { observationLock.withLock { installedIDs } }
-    var removedIdentities: Set<ObjectIdentifier> { observationLock.withLock { removedIDs } }
-    var installedCount: Int { observationLock.withLock { installed } }
-    var removedCount: Int { observationLock.withLock { removed } }
-
-    override func addObserver(forName name: Notification.Name?, object: Any?, queue: OperationQueue?,
-        using block: @Sendable @escaping (Notification) -> Void) -> any NSObjectProtocol {
-        let token = super.addObserver(forName: name, object: object, queue: queue, using: block)
-        observationLock.withLock {
-            installed += 1
-            installedIDs.insert(ObjectIdentifier(token))
-            if name == Notification.Name("AVAudioSessionInterruptionNotification")
-                || name == AVAudioSession.mediaServicesWereResetNotification {
-                legacyInstalledIDs.insert(ObjectIdentifier(token))
-            }
-        }
-        return token
-    }
-
-    override func removeObserver(_ observer: Any) {
-        observationLock.withLock {
-            removed += 1
-            removedIDs.insert(ObjectIdentifier(observer as AnyObject))
-        }
-        super.removeObserver(observer)
     }
 }

@@ -119,7 +119,22 @@ final class PlaybackControlExecutor: @unchecked Sendable {
                 switch safetyIngress.performAudioSessionCall(action) {
                 case .retry: continue
                 case .rejected: return
-                case .performed(let value): result = value; return
+                case .performed(let value):
+                    switch value {
+                    case .claimRejected(_, _, _, _, let routeBoundaryTimeout):
+                        if let routeBoundaryTimeout {
+                            eventDrainRegistry?.publishRouteBoundaryTimeout(routeBoundaryTimeout)
+                        }
+                        result = .rejected
+                    case .completed(let completion, _, _, _):
+                        if let routeBoundaryTimeout = completion.routeBoundaryTimeout {
+                            eventDrainRegistry?.publishRouteBoundaryTimeout(routeBoundaryTimeout)
+                        }
+                        result = value
+                    default:
+                        result = value
+                    }
+                    return
                 }
             }
         }

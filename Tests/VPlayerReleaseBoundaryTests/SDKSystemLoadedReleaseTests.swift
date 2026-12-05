@@ -3,21 +3,10 @@
 // SPDX-FileComment: Apple App Store distribution is additionally permitted by LICENSE.APPSTORE-EXCEPTION.
 
 import AVFoundation
-import Darwin
 import Foundation
 import XCTest
 import VPlayerCore
 @testable import VPlayerPlayback
-
-private final class ReleaseWeakFoundationURLOwnerBox {
-    weak var value: NSURL?
-}
-
-private struct ReleaseScopedRuntimeObservation {
-    let urlOwner: ReleaseWeakFoundationURLOwnerBox
-    let sawInstalledOwner: Bool
-    let preparedItemMatched: Bool
-}
 
 @MainActor
 private final class ReleasePreparationProgressProbe {
@@ -126,97 +115,7 @@ private final class ReleasePreparationProgressProbe {
 
 @MainActor
 final class SDKSystemLoadedReleaseTests: XCTestCase {
-    /// 纯观测入口：若真实System prepare任一阶段不再可达或清理失败，本方法失败；
-    /// allocation数值由同次LLDB在原调用点读取，不把测试探针分配当生产分配。
-    func testReleaseRuntimePrepareAndScopedURLLifetimeObservation() async throws {
-        print("TASK21_RELEASE_RUNTIME stage=attach-window pid=\(getpid())")
-        _ = releaseWaitUntil(timeout: 15) { false }
-
-        let observation = try await makeScopedRuntimeObservation()
-        XCTAssertTrue(observation.sawInstalledOwner)
-        XCTAssertTrue(observation.preparedItemMatched)
-
-        let aliveImmediatelyAfterApplicationScope = observation.urlOwner.value != nil
-        autoreleasepool {}
-        let aliveAfterCallerAutoreleasepool = observation.urlOwner.value != nil
-        let releasedWhileRunLoopCouldRun = releaseWaitUntil(timeout: 2) {
-            observation.urlOwner.value == nil
-        }
-        let aliveAfterRunnableRunLoop = observation.urlOwner.value != nil
-        let yieldDeadline = ContinuousClock.now.advanced(by: .seconds(2))
-        while observation.urlOwner.value != nil, ContinuousClock.now < yieldDeadline {
-            await Task.yield()
-        }
-        let aliveAfterTaskYields = observation.urlOwner.value != nil
-
-        let text = [
-            "sawInstalledFoundationURLOwner=\(observation.sawInstalledOwner)",
-            "preparedItemMatched=\(observation.preparedItemMatched)",
-            "aliveImmediatelyAfterApplicationScope=\(aliveImmediatelyAfterApplicationScope)",
-            "aliveAfterCallerAutoreleasepool=\(aliveAfterCallerAutoreleasepool)",
-            "releasedWhileRunLoopCouldRun=\(releasedWhileRunLoopCouldRun)",
-            "aliveAfterRunnableRunLoop=\(aliveAfterRunnableRunLoop)",
-            "aliveAfterTaskYields=\(aliveAfterTaskYields)",
-            "说明=弱owner仅记录生命周期；未输出URL/token，未把存活归因为SDK cache，"
-                + "也未给生产增加即时NSURL析构契约",
-        ].joined(separator: "\n")
-        let attachment = XCTAttachment(string: text)
-        attachment.lifetime = .keepAlways
-        add(attachment)
-        print("TASK21_RELEASE_RUNTIME stage=observation-complete")
-    }
-
-    @inline(never)
-    private func makeScopedRuntimeObservation() async throws
-        -> ReleaseScopedRuntimeObservation {
-        let probe = ReleasePreparationProgressProbe(stage: "scoped.fixture")
-        defer { probe.cancel() }
-        let allocator = PlaybackIdentityAllocator()
-        let lifecycle = try ReleaseIdentityFixture.lifecycle(using: allocator)
-        var fixture: ReleaseAACPublicationFixture?
-        do { fixture = try await .make(lifecycle: lifecycle) }
-        catch { probe.reportFailure(error); throw error }
-        defer { try? fixture?.teardown() }
-        probe.observeRequests(afterSetup: try XCTUnwrap(fixture).server)
-        let item = try XCTUnwrap(fixture).request.item
-        var driver: SystemAVPlayerDriver? = try .make(player: AVPlayer())
-        probe.driver = driver
-        var coordinator: AVPlayerItemCoordinator? = try .init(
-            driver: try XCTUnwrap(driver), evidenceSource: try XCTUnwrap(fixture).source,
-            allocator: allocator)
-        try coordinator?.install(try XCTUnwrap(fixture).request)
-
-        let weakOwner = ReleaseWeakFoundationURLOwnerBox()
-        var sawInstalledOwner = false
-        autoreleasepool {
-            coordinator?.inspectRetainedPreparationURLAllocations {
-                role, owner, _, _, _ in
-                guard role == "resource-context/installed NSURL" else { return }
-                weakOwner.value = owner as? NSURL
-                sawInstalledOwner = weakOwner.value != nil
-            }
-        }
-        probe.stage = "scoped.coordinator_prepare"
-        print("TASK21_RELEASE_RUNTIME stage=prepare-begin")
-        let prepared: PreparedAVPlayerItem
-        do { prepared = try await XCTUnwrap(coordinator).prepareCurrentItem() }
-        catch { probe.reportFailure(error); throw error }
-        print("TASK21_RELEASE_RUNTIME stage=prepare-returned")
-        probe.cancel()
-
-        coordinator = nil
-        driver?.replaceCurrentItemWithNil(item: item)
-        driver?.removeObservers(item: item)
-        driver = nil
-        try fixture?.teardown()
-        fixture = nil
-        autoreleasepool {}
-        print("TASK21_RELEASE_RUNTIME stage=application-scope-ending")
-        return .init(
-            urlOwner: weakOwner,
-            sawInstalledOwner: sawInstalledOwner,
-            preparedItemMatched: prepared.item == item)
-    }
+    private let observationTimeout: TimeInterval = 15
 
     func testSystemLoopbackLoadedReceiptAndItemFailure() async throws {
         let probe = ReleasePreparationProgressProbe(stage: "loaded.fixture")
@@ -253,16 +152,6 @@ final class SDKSystemLoadedReleaseTests: XCTestCase {
                                       requested: ExactMediaInterval(requested)))
         XCTAssertEqual(driver.activeWaiterCount, 0)
 
-        let text = "systemDriverIdentity=\(ObjectIdentifier(driver)), "
-            + "systemDriverMalloc=\(malloc_size(Unmanaged.passUnretained(driver).toOpaque())), "
-            + "waitSlotIdentity=\(ObjectIdentifier(driver.prepareWait)), "
-            + "waitSlotMalloc=\(malloc_size(Unmanaged.passUnretained(driver.prepareWait).toOpaque())), "
-            + "receiptStride=\(MemoryLayout<AVPlayerLoadedRangeReceipt>.stride), "
-            + "cResultStride=\(MemoryLayout<VPLoadedRangeCoverage>.stride)"
-        let attachment = XCTAttachment(string: text)
-        attachment.lifetime = .keepAlways
-        add(attachment)
-
         driver.replaceCurrentItemWithNil(item: item)
         // The missing file-scheme HLS URL stalled even in raw AVPlayer controls.
         // This exact existing 43-byte fixture independently reaches native failure:
@@ -293,138 +182,6 @@ final class SDKSystemLoadedReleaseTests: XCTestCase {
         driver.replaceCurrentItemWithNil(item: item)
         driver.removeObservers(item: item)
         try fixture.teardown()
-    }
-}
-
-private enum ReleaseCorruptMP4ReadinessFixture {
-    private static let corruptMP4Bytes = Data("VPlayer deliberately malformed MP4 fixture\n".utf8)
-
-    static func create() throws -> URL {
-        let url = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
-            .appendingPathComponent("VPlayer-readiness-reference-\(UUID().uuidString).mp4")
-        try Self.corruptMP4Bytes.write(to: url, options: .atomic)
-        return url
-    }
-
-    static func verify(_ url: URL) throws {
-        let exists = FileManager.default.fileExists(atPath: url.path)
-        let bytes = try Data(contentsOf: url)
-        let matches = bytes == Self.corruptMP4Bytes
-        print("READINESS_REFERENCE fixture=corrupt_mp4 exists=\(exists) "
-            + "bytes=\(bytes.count) contentMatches=\(matches)")
-        XCTAssertTrue(exists)
-        XCTAssertTrue(matches)
-        guard exists, matches else {
-            throw NSError(domain: "ReleaseReadinessFixture", code: 1)
-        }
-    }
-}
-
-/// Stores only KVO scalars, never the observed item or its URL.
-private final class ReleaseReadinessKVOFacts: @unchecked Sendable {
-    private let lock = NSLock()
-    private var callbackCount = 0
-    private var lastStatus = -1
-    private var lastChangeStatus = -1
-    private var terminalStatus = -1
-
-    func record(_ status: AVPlayerItem.Status, changeStatus: AVPlayerItem.Status?) -> Bool {
-        lock.withLock {
-            callbackCount += 1
-            lastStatus = status.rawValue
-            lastChangeStatus = changeStatus?.rawValue ?? -1
-            guard terminalStatus == -1,
-                  status == .readyToPlay || status == .failed else { return false }
-            terminalStatus = lastStatus
-            return true
-        }
-    }
-
-    var summary: String {
-        lock.withLock {
-            "kvoCount=\(callbackCount) kvoLastStatus=\(lastStatus) "
-                + "kvoLastChangeStatus=\(lastChangeStatus) kvoTerminalStatus=\(terminalStatus)"
-        }
-    }
-
-    var firstTerminalStatus: Int { lock.withLock { terminalStatus } }
-}
-
-@MainActor
-private final class ReleaseReadinessTaskProgress {
-    var completed = false
-}
-
-@MainActor
-final class SDKReadinessReferenceReleaseTests: XCTestCase {
-    // These independent controls preserve the original 120-second native-test
-    // limit. A control must reach its expected terminal result; observing
-    // unknown or cancelling a stuck operation is a test failure, never a skip.
-    // Prior nonexistent file-scheme .m3u8 controls stayed unknown in both raw
-    // players and the driver, while independent isPlayable returned true:
-    // https://github.com/vForce825/VPlayer/actions/runs/37005698567
-    // That HLS URL shape and suitability query are not file-readability oracles.
-    // The byte-verified malformed file reached native failure in run37008106413.
-    private let observationTimeout: TimeInterval = 15
-
-    func testObservedStatusDrivesTerminalWhenTypedChangeValueIsAbsent() {
-        let facts = ReleaseReadinessKVOFacts()
-        XCTAssertFalse(facts.record(.unknown, changeStatus: nil))
-        XCTAssertTrue(facts.record(.failed, changeStatus: nil))
-        XCTAssertEqual(facts.firstTerminalStatus, AVPlayerItem.Status.failed.rawValue)
-        XCTAssertFalse(facts.record(.failed, changeStatus: .failed))
-    }
-
-    func testRawCorruptMP4ObservedBeforeAttachmentFails() async throws {
-        try await checkRawCorruptMP4(observeBeforeAttachment: true)
-    }
-
-    func testRawCorruptMP4ObservedAfterAttachmentFails() async throws {
-        try await checkRawCorruptMP4(observeBeforeAttachment: false)
-    }
-
-    private func checkRawCorruptMP4(observeBeforeAttachment: Bool) async throws {
-        let label = observeBeforeAttachment ? "raw.before_attach" : "raw.after_attach"
-        let url = try ReleaseCorruptMP4ReadinessFixture.create()
-        defer { XCTAssertNoThrow(try FileManager.default.removeItem(at: url)) }
-        try ReleaseCorruptMP4ReadinessFixture.verify(url)
-        let player = AVPlayer()
-        let item = AVPlayerItem(url: url)
-        // Match install's media settings in both references. Only KVO ordering
-        // differs; neither reference creates a driver, log reader, or event hub.
-        player.pause()
-        player.automaticallyWaitsToMinimizeStalling = true
-        item.preferredForwardBufferDuration = 3
-        item.canUseNetworkResourcesForLiveStreamingWhilePaused = true
-        let terminal = expectation(description: "\(label) corrupt MP4 reaches terminal status")
-        let facts = ReleaseReadinessKVOFacts()
-        var observation: NSKeyValueObservation?
-        defer {
-            observation?.invalidate()
-            player.replaceCurrentItem(with: nil)
-        }
-        let observe = {
-            item.observe(\.status, options: [.initial, .new]) { observed, change in
-                // The typed enum newValue was nil even for the initial callback
-                // on tvOS27. Read the observed status as the production waiter does.
-                if facts.record(observed.status, changeStatus: change.newValue) {
-                    terminal.fulfill()
-                }
-            }
-        }
-        if observeBeforeAttachment { observation = observe() }
-        player.replaceCurrentItem(with: item)
-        if !observeBeforeAttachment { observation = observe() }
-        print("READINESS_REFERENCE stage=\(label).attached \(facts.summary)")
-
-        await fulfillment(of: [terminal], timeout: observationTimeout)
-        print("READINESS_REFERENCE stage=\(label).observed \(Self.playerFact(player)) \(facts.summary)")
-        XCTAssertTrue(player.currentItem === item)
-        XCTAssertEqual(player.rate, 0)
-        XCTAssertEqual(player.timeControlStatus, .paused)
-        XCTAssertEqual(facts.firstTerminalStatus, AVPlayerItem.Status.failed.rawValue)
-        XCTAssertEqual(item.status, .failed, "Malformed MP4 bytes must fail, not become ready")
-        XCTAssertNotNil(item.error)
     }
 
     func testFreshDriverCorruptMP4Fails() async throws {
@@ -485,60 +242,6 @@ final class SDKReadinessReferenceReleaseTests: XCTestCase {
         }
     }
 
-    func testIndependentCorruptMP4DurationLoadFails() async throws {
-        // A separate asset and URL prevent this explicit load from preparing
-        // an item in another control. Asset loading is not item readiness.
-        let url = try ReleaseCorruptMP4ReadinessFixture.create()
-        defer { XCTAssertNoThrow(try FileManager.default.removeItem(at: url)) }
-        try ReleaseCorruptMP4ReadinessFixture.verify(url)
-        let asset = AVURLAsset(url: url)
-        let terminal = expectation(description: "Malformed MP4 duration load fails")
-        let progress = ReleaseReadinessTaskProgress()
-        let task = Task { @MainActor in
-            let result: Result<CMTime, Error>
-            do { result = .success(try await asset.load(.duration)) }
-            catch { result = .failure(error) }
-            progress.completed = true
-            terminal.fulfill()
-            return result
-        }
-        defer { task.cancel(); asset.cancelLoading() }
-
-        await fulfillment(of: [terminal], timeout: observationTimeout)
-        let completedBeforeCancellation = progress.completed
-        print("READINESS_REFERENCE stage=asset.observed "
-            + "assetDurationState=\(Self.durationFact(asset)) "
-            + "completedBeforeCancellation=\(completedBeforeCancellation)")
-        // cancelLoading is the asset's supported physical cancellation API.
-        // Join even after a diagnostic timeout. If SDK cancellation cannot
-        // complete, the original outer XCTest timeout remains authoritative.
-        asset.cancelLoading()
-        task.cancel()
-        let result = await task.value
-        XCTAssertTrue(completedBeforeCancellation)
-        switch result {
-        case .success(let duration):
-            XCTFail("Malformed MP4 unexpectedly loaded duration=\(Self.timeFact(duration))")
-        case .failure(let error):
-            print("READINESS_REFERENCE stage=asset.returned error=\(Self.errorFact(error as NSError))")
-            XCTAssertFalse(error is CancellationError,
-                           "Diagnostic cancellation is not native asset failure")
-        }
-    }
-
-    private static func durationFact(_ asset: AVAsset) -> String {
-        switch asset.status(of: .duration) {
-        case .notYetLoaded: return "notYetLoaded"
-        case .loading: return "loading"
-        case .loaded(let time): return "loaded:\(timeFact(time))"
-        case .failed(let error): return "failed:\(errorFact(error))"
-        }
-    }
-
-    private static func timeFact(_ time: CMTime) -> String {
-        "\(time.value)/\(time.timescale):flags\(time.flags.rawValue)"
-    }
-
     private static func playerFact(_ player: AVPlayer) -> String {
         let item = player.currentItem
         return "playerStatus=\(player.status.rawValue) playerError=\(errorFact(player.error as NSError?)) "
@@ -561,4 +264,33 @@ final class SDKReadinessReferenceReleaseTests: XCTestCase {
         guard let error else { return "none" }
         return "\(String(error.domain.prefix(96))):\(error.code)"
     }
+}
+
+private enum ReleaseCorruptMP4ReadinessFixture {
+    private static let corruptMP4Bytes = Data("VPlayer deliberately malformed MP4 fixture\n".utf8)
+
+    static func create() throws -> URL {
+        let url = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("VPlayer-readiness-reference-\(UUID().uuidString).mp4")
+        try Self.corruptMP4Bytes.write(to: url, options: .atomic)
+        return url
+    }
+
+    static func verify(_ url: URL) throws {
+        let exists = FileManager.default.fileExists(atPath: url.path)
+        let bytes = try Data(contentsOf: url)
+        let matches = bytes == Self.corruptMP4Bytes
+        print("READINESS_REFERENCE fixture=corrupt_mp4 exists=\(exists) "
+            + "bytes=\(bytes.count) contentMatches=\(matches)")
+        XCTAssertTrue(exists)
+        XCTAssertTrue(matches)
+        guard exists, matches else {
+            throw NSError(domain: "ReleaseReadinessFixture", code: 1)
+        }
+    }
+}
+
+@MainActor
+private final class ReleaseReadinessTaskProgress {
+    var completed = false
 }

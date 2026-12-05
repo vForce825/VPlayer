@@ -57,7 +57,7 @@ _FUNCTIONAL_SUITES = (
         'testCloseIsIdempotentAndLateDelegateStopDoesNotReopenSession',)),
     ('VPlayeriOSTests', 'IOSPlaybackSessionTests', (
         'testMinimizingAndRestoringKeepsSameModelAndRemoteStopRetiresSession',)),
-    ('VPlayeriOSTests', 'VPlayerAppStartupTests', (
+    ('VPlayeriOSTests', 'AppLaunchAndBootstrapTests', (
         'testSeededFixtureLaunchFlagIsHonoredOnlyInDebugBuilds',)),
     ('VPlayeriOSTests', 'PlaybackMetricsTests', (
         'testInactiveSignpostsDoNotCreateIntervalsOrAsyncLifetimes',

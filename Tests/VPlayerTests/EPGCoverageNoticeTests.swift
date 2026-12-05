@@ -3,7 +3,9 @@
 // SPDX-FileComment: Apple App Store distribution is additionally permitted by LICENSE.APPSTORE-EXCEPTION.
 
 import XCTest
+#if !VPLAYER_MACOS_HEADLESS_TESTS
 @testable import VPlayer
+#endif
 
 final class EPGCoverageNoticeTests: XCTestCase {
     private let now = Date(timeIntervalSince1970: 2_000_000_000)

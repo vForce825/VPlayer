@@ -11,35 +11,6 @@ final class RefreshCoordinatorTests: XCTestCase {
     private let profileID = UUID(uuidString: "00000000-0000-0000-0000-000000000801")!
     private let now = Date(timeIntervalSince1970: 8_000)
 
-    func testURLRoundTripRegistersFreshAttemptAfterOldSharedFlight() async throws {
-        for resource in RefreshResource.allCases {
-            let original = makeProfile()
-            let repository = RepositorySpy(profiles: [original])
-            let downloader = FakeRemoteDownloader(data: [.playlist: validPlaylist(name: "当前频道"), .epg: validEPG()], isSuspended: true)
-            let joined = expectation(description: "新调用已加入旧下载")
-            let fixedNow = now
-            let coordinator = RefreshCoordinator(repository: repository, downloader: downloader, now: { fixedNow },
-                waiterRegistrationObserver: { if $0.waiterCount == 2 { joined.fulfill() } })
-            let first = Task { await coordinator.refresh(profileID: profileID, resources: [resource], trigger: .manual) }
-            await waitUntil { await downloader.invocationCount(for: resource) == 1 }
-            let changed = resource == .playlist
-                ? makeProfile(m3uURL: URL(string: "https://example.test/changed.m3u")!)
-                : makeProfile(epgURL: URL(string: "https://example.test/changed.xml")!)
-            await repository.replaceProfiles([changed], activeProfileID: profileID)
-            await repository.replaceProfiles([original], activeProfileID: profileID)
-            let latest = Task { await coordinator.refresh(profileID: profileID, resources: [resource], trigger: .manual) }
-            await fulfillment(of: [joined], timeout: 2)
-            await downloader.resume(resource)
-            let oldOutcome = await first.value
-            let newOutcome = await latest.value
-            XCTAssertEqual(oldOutcome.first?.succeeded, false)
-            XCTAssertEqual(newOutcome.first?.succeeded, true)
-            XCTAssertNotEqual(oldOutcome.first?.attemptID, newOutcome.first?.attemptID)
-            let downloads = await downloader.invocationCount(for: resource)
-            XCTAssertEqual(downloads, 2)
-        }
-    }
-
     func testPlaylistSuccessAndMalformedEPGHaveIndependentOutcomesAndSnapshots() async throws {
         let profile = makeProfile()
         let originalPlaylist = [channel(name: "Original")]
@@ -214,199 +185,6 @@ final class RefreshCoordinatorTests: XCTestCase {
         await assertTemporaryDownloadsWereDeleted(downloader)
     }
 
-    func testSimultaneousSameProfileResourceRefreshesShareOneInFlightTask() async {
-        let repository = RepositorySpy(profiles: [makeProfile()])
-        let downloader = FakeRemoteDownloader(
-            data: [.playlist: validPlaylist(name: "One")],
-            delay: .milliseconds(100)
-        )
-        let coordinator = makeCoordinator(repository: repository, downloader: downloader)
-        let id = profileID
-
-        async let first = coordinator.refresh(
-            profileID: id,
-            resources: [.playlist],
-            trigger: .manual
-        )
-        async let second = coordinator.refresh(
-            profileID: id,
-            resources: [.playlist],
-            trigger: .background
-        )
-        let results = await (first, second)
-        let playlistInvocationCount = await downloader.invocationCount(for: .playlist)
-
-        XCTAssertEqual(results.0, results.1)
-        XCTAssertEqual(playlistInvocationCount, 1)
-        let snapshot = await repository.snapshot()
-        XCTAssertEqual(snapshot.events.filter { $0 == .attempt(profileID, .playlist) }.count, 1)
-        XCTAssertEqual(snapshot.events.filter { $0 == .success(profileID, .playlist) }.count, 1)
-        await assertTemporaryDownloadsWereDeleted(downloader)
-    }
-
-    func testCancellingSoleWaiterReturnsPromptlyAndCancelsSharedWork() async throws {
-        let repository = RepositorySpy(profiles: [makeProfile()])
-        let downloader = FakeRemoteDownloader(
-            data: [.playlist: validPlaylist(name: "Unused")],
-            isSuspended: true
-        )
-        let coordinator = makeCoordinator(repository: repository, downloader: downloader)
-        let completion = OutcomeProbe()
-        let caller = Task {
-            let outcomes = await coordinator.refresh(
-                profileID: profileID,
-                resources: [.playlist],
-                trigger: .manual
-            )
-            await completion.record(outcomes)
-        }
-        await waitUntil { await downloader.invocationCount(for: .playlist) == 1 }
-
-        caller.cancel()
-
-        await waitUntil(timeout: .milliseconds(250)) { await completion.value != nil }
-        let completedOutcomes = await completion.value
-        let promptOutcome = try XCTUnwrap(completedOutcomes?.first)
-        XCTAssertFalse(promptOutcome.succeeded)
-        XCTAssertEqual(promptOutcome.message, "刷新已取消。")
-        await waitUntil { await downloader.cancellationCount(for: .playlist) == 1 }
-        await waitUntil {
-            let snapshot = await repository.snapshot()
-            return snapshot.events.contains {
-                if case .failure(self.profileID, .playlist, _) = $0 { return true }
-                return false
-            }
-        }
-
-        let snapshot = await repository.snapshot()
-        XCTAssertEqual(snapshot.playlistInstallCount, 0)
-        XCTAssertEqual(snapshot.events.filter { $0 == .attempt(profileID, .playlist) }.count, 1)
-        XCTAssertEqual(snapshot.events.filter { $0 == .success(profileID, .playlist) }.count, 0)
-        XCTAssertEqual(snapshot.profiles[0].m3uStatus.state, .failed)
-        await assertTemporaryDownloadsWereDeleted(downloader)
-        _ = await caller.result
-    }
-
-    func testRefreshArrivingWhileCancelledFlightDrainsStartsFreshWork() async throws {
-        let repository = RepositorySpy(profiles: [makeProfile()])
-        let downloader = FakeRemoteDownloader(
-            data: [.playlist: validPlaylist(name: "Retry")],
-            isSuspended: true,
-            cancellationDelay: .milliseconds(150)
-        )
-        let coordinator = makeCoordinator(repository: repository, downloader: downloader)
-        let firstCompletion = OutcomeProbe()
-        let retryCompletion = OutcomeProbe()
-        let first = Task {
-            let outcomes = await coordinator.refresh(
-                profileID: profileID,
-                resources: [.playlist],
-                trigger: .manual
-            )
-            await firstCompletion.record(outcomes)
-        }
-        await waitUntil { await downloader.invocationCount(for: .playlist) == 1 }
-        first.cancel()
-        await waitUntil(timeout: .milliseconds(250)) { await firstCompletion.value != nil }
-
-        let retry = Task {
-            let outcomes = await coordinator.refresh(
-                profileID: profileID,
-                resources: [.playlist],
-                trigger: .manual
-            )
-            await retryCompletion.record(outcomes)
-        }
-        try await Task.sleep(for: .milliseconds(50))
-        let invocationCountWhileDraining = await downloader.invocationCount(for: .playlist)
-        let prematureRetryOutcomes = await retryCompletion.value
-        XCTAssertEqual(invocationCountWhileDraining, 1)
-        XCTAssertNil(prematureRetryOutcomes)
-
-        await waitUntil { await downloader.invocationCount(for: .playlist) == 2 }
-        await downloader.resume(.playlist)
-        await waitUntil { await retryCompletion.value != nil }
-
-        let firstOutcomes = await firstCompletion.value
-        let retryOutcomes = await retryCompletion.value
-        XCTAssertEqual(firstOutcomes?.first?.succeeded, false)
-        XCTAssertEqual(firstOutcomes?.first?.message, "刷新已取消。")
-        XCTAssertEqual(retryOutcomes?.first?.succeeded, true)
-        XCTAssertNil(retryOutcomes?.first?.message)
-        let snapshot = await repository.snapshot()
-        XCTAssertEqual(snapshot.playlistInstallCount, 1)
-        XCTAssertEqual(snapshot.events.filter { $0 == .attempt(profileID, .playlist) }.count, 2)
-        XCTAssertEqual(snapshot.events.filter { $0 == .success(profileID, .playlist) }.count, 1)
-        XCTAssertEqual(snapshot.profiles[0].m3uStatus.state, .succeeded)
-        let cancellationCount = await downloader.cancellationCount(for: .playlist)
-        XCTAssertEqual(cancellationCount, 1)
-        await assertTemporaryDownloadsWereDeleted(downloader)
-        _ = await first.result
-        _ = await retry.result
-    }
-
-    func testCancellingOneOfTwoWaitersDoesNotCancelSharedWork() async throws {
-        let repository = RepositorySpy(profiles: [makeProfile()])
-        let downloader = FakeRemoteDownloader(
-            data: [.playlist: validPlaylist(name: "Shared")],
-            isSuspended: true
-        )
-        let coordinator = makeCoordinator(repository: repository, downloader: downloader)
-        let firstCompletion = OutcomeProbe()
-        let secondCompletion = OutcomeProbe()
-        let first = Task {
-            let outcomes = await coordinator.refresh(
-                profileID: profileID,
-                resources: [.playlist],
-                trigger: .manual
-            )
-            await firstCompletion.record(outcomes)
-        }
-        await waitUntil { await downloader.invocationCount(for: .playlist) == 1 }
-        let second = Task {
-            let outcomes = await coordinator.refresh(
-                profileID: profileID,
-                resources: [.playlist],
-                trigger: .background
-            )
-            await secondCompletion.record(outcomes)
-        }
-        try await Task.sleep(for: .milliseconds(30))
-
-        first.cancel()
-
-        await waitUntil(timeout: .milliseconds(250)) { await firstCompletion.value != nil }
-        let firstOutcomes = await firstCompletion.value
-        let cancelledOutcome = try XCTUnwrap(firstOutcomes?.first)
-        XCTAssertFalse(cancelledOutcome.succeeded)
-        XCTAssertEqual(cancelledOutcome.message, "刷新已取消。")
-        XCTAssertNotNil(cancelledOutcome.attemptID)
-        let prematureSecondOutcomes = await secondCompletion.value
-        let invocationCount = await downloader.invocationCount(for: .playlist)
-        let cancellationCount = await downloader.cancellationCount(for: .playlist)
-        XCTAssertNil(prematureSecondOutcomes)
-        XCTAssertEqual(invocationCount, 1)
-        XCTAssertEqual(cancellationCount, 0)
-
-        await downloader.resume(.playlist)
-        await waitUntil { await secondCompletion.value != nil }
-        let secondOutcomes = await secondCompletion.value
-        let successfulOutcome = try XCTUnwrap(secondOutcomes?.first)
-        XCTAssertTrue(successfulOutcome.succeeded)
-        XCTAssertNil(successfulOutcome.message)
-        XCTAssertEqual(successfulOutcome.attemptID, cancelledOutcome.attemptID)
-        let snapshot = await repository.snapshot()
-        XCTAssertEqual(snapshot.playlistInstallCount, 1)
-        XCTAssertEqual(snapshot.events.filter { $0 == .attempt(profileID, .playlist) }.count, 1)
-        XCTAssertEqual(snapshot.events.filter { $0 == .success(profileID, .playlist) }.count, 1)
-        XCTAssertEqual(snapshot.events.compactMap(\.resource).filter { $0 == .playlist }.count, 3)
-        XCTAssertEqual(snapshot.profiles[0].m3uStatus.state, .succeeded)
-        XCTAssertEqual(snapshot.profiles[0].m3uStatus.attemptID, successfulOutcome.attemptID)
-        await assertTemporaryDownloadsWereDeleted(downloader)
-        _ = await first.result
-        _ = await second.result
-    }
-
     func testPlaylistAndEPGUseIndependentInFlightKeys() async {
         let repository = RepositorySpy(profiles: [makeProfile()])
         let downloader = FakeRemoteDownloader(
@@ -414,15 +192,23 @@ final class RefreshCoordinatorTests: XCTestCase {
                 .playlist: validPlaylist(name: "One"),
                 .epg: validEPG()
             ],
-            delay: .milliseconds(50)
+            isSuspended: true
         )
         let coordinator = makeCoordinator(repository: repository, downloader: downloader)
 
-        let outcomes = await coordinator.refresh(
-            profileID: profileID,
-            resources: [.epg, .playlist],
-            trigger: .background
-        )
+        let refreshTask = Task {
+            await coordinator.refresh(
+                profileID: profileID,
+                resources: [.epg, .playlist],
+                trigger: .background
+            )
+        }
+        await downloader.waitForInvocation(resource: .playlist, count: 1)
+        await downloader.waitForInvocation(resource: .epg, count: 1)
+        await downloader.resume(.playlist)
+        await downloader.resume(.epg)
+
+        let outcomes = await refreshTask.value
         let playlistInvocationCount = await downloader.invocationCount(for: .playlist)
         let epgInvocationCount = await downloader.invocationCount(for: .epg)
 
@@ -453,6 +239,131 @@ final class RefreshCoordinatorTests: XCTestCase {
         XCTAssertEqual(snapshot.events.count, 2)
         XCTAssertEqual(snapshot.events.first, .attempt(profileID, .playlist))
         XCTAssertEqual(snapshot.profiles[0].m3uStatus.state, .failed)
+    }
+
+    func testPreCancelledTaskReturnsCancellationWithoutTouchingRepositoryOrDownloader() async throws {
+        let repository = RepositorySpy(profiles: [makeProfile()])
+        let downloader = FakeRemoteDownloader(data: [.playlist: validPlaylist(name: "Unused")])
+        let coordinator = makeCoordinator(repository: repository, downloader: downloader)
+
+        let task = Task { () -> [RefreshOutcome] in
+            withUnsafeCurrentTask { $0?.cancel() }
+            return await coordinator.refresh(
+                profileID: profileID,
+                resources: [.playlist],
+                trigger: .manual
+            )
+        }
+        let outcomes = await task.value
+        let outcome = try XCTUnwrap(outcomes.first)
+
+        XCTAssertFalse(outcome.succeeded)
+        XCTAssertEqual(outcome.message, "刷新已取消。")
+        XCTAssertNil(outcome.attemptID)
+        let snapshot = await repository.snapshot()
+        XCTAssertEqual(snapshot.profileLookupCount, 0)
+        let invocationCount = await downloader.invocationCount(for: .playlist)
+        XCTAssertEqual(invocationCount, 0)
+    }
+
+    func testMissingProfileReturnsSanitizedNotFoundFailure() async throws {
+        let repository = RepositorySpy(profiles: [])
+        let downloader = FakeRemoteDownloader(data: [.playlist: validPlaylist(name: "Unused")])
+        let coordinator = makeCoordinator(repository: repository, downloader: downloader)
+
+        let outcomes = await coordinator.refresh(
+            profileID: profileID,
+            resources: [.playlist],
+            trigger: .manual
+        )
+        let outcome = try XCTUnwrap(outcomes.first)
+
+        XCTAssertFalse(outcome.succeeded)
+        XCTAssertNil(outcome.attemptID)
+        XCTAssertTrue(outcome.message?.contains("未找到对应的播放列表配置") == true)
+        let invocationCount = await downloader.invocationCount(for: .playlist)
+        XCTAssertEqual(invocationCount, 0)
+    }
+
+    func testNonRemotePlaylistResponseURLIsRejectedWithoutInstalling() async throws {
+        let repository = RepositorySpy(profiles: [makeProfile()])
+        let downloader = FakeRemoteDownloader(
+            data: [.playlist: validPlaylist(name: "Local")],
+            responseURLByResource: [.playlist: URL(fileURLWithPath: "/tmp/local.m3u")]
+        )
+        let coordinator = makeCoordinator(repository: repository, downloader: downloader)
+
+        let outcomes = await coordinator.refresh(
+            profileID: profileID,
+            resources: [.playlist],
+            trigger: .manual
+        )
+        let outcome = try XCTUnwrap(outcomes.first)
+
+        XCTAssertFalse(outcome.succeeded)
+        XCTAssertTrue(outcome.message?.contains("仅支持 HTTP 或 HTTPS 地址") == true)
+        let snapshot = await repository.snapshot()
+        XCTAssertEqual(snapshot.playlistInstallCount, 0)
+        XCTAssertEqual(snapshot.profiles[0].m3uStatus.state, .failed)
+        await assertTemporaryDownloadsWereDeleted(downloader)
+    }
+
+    func testSanitizedSummariesMapHTTPDownloadNetworkParsingAndRepositoryErrors() async throws {
+        let cases: [(RefreshResource, any Error, String)] = [
+            (.playlist, RemoteDownloadError.invalidResponse, "服务器返回了无法识别的响应"),
+            (.playlist, RemoteDownloadError.httpStatus(401), "HTTP 401"),
+            (.playlist, RemoteDownloadError.httpStatus(403), "HTTP 403"),
+            (.playlist, RemoteDownloadError.httpStatus(404), "HTTP 404"),
+            (.playlist, RemoteDownloadError.httpStatus(410), "HTTP 410"),
+            (.playlist, RemoteDownloadError.httpStatus(429), "HTTP 429"),
+            (.playlist, RemoteDownloadError.httpStatus(503), "HTTP 503"),
+            (.playlist, RemoteDownloadError.httpStatus(418), "HTTP 418"),
+            (.playlist, RemoteDownloadError.responseTooLarge(limit: 10 * 1_048_576), "10 MB"),
+            (.playlist, URLError(.timedOut), "连接服务器超时"),
+            (.playlist, PlaylistTextDecodingError.unsupportedEncoding, "编码不受支持"),
+            (.epg, XMLTVParserError.malformed, "XML 格式损坏"),
+            (.epg, XMLTVParserError.entityDeclarationForbidden, "不安全的 XML 实体声明"),
+            (.epg, XMLTVParserError.excessiveDepth, "嵌套层级过深"),
+            (.epg, XMLTVParserError.excessiveText, "单段文本过长"),
+            (.epg, XMLTVParserError.excessiveChannels, "频道数量超出上限"),
+            (.epg, XMLTVParserError.excessiveProgrammes, "节目数量超出上限"),
+            (.epg, XMLTVParserError.excessiveEvents, "内容过于庞大"),
+            (.epg, XMLTVParserError.invalidProgramme, "格式异常的节目条目"),
+            (.epg, LibraryRepositoryError.epgHasNoChannels, "未包含任何频道信息"),
+            (.playlist, LibraryRepositoryError.invalidChannelProfile, "频道归属与当前播放列表不一致"),
+            (.playlist, LibraryRepositoryError.duplicatePlaylistChannel, "存在重复频道"),
+            (.playlist, LibraryRepositoryError.corruptPersistedValue, "本地资料库数据异常"),
+            (.playlist, LibraryRepositoryError.corruptPersistedField(field: "streamURL"), "本地资料库字段异常（streamURL）"),
+            (
+                .playlist,
+                LibraryRepositoryError.persistedValueDecodingFailed(
+                    field: "attributes",
+                    diagnostic: ErrorDiagnosticSnapshot(typeName: "DecodingError", message: "corrupt")
+                ),
+                "本地资料库数据读取异常（attributes）"
+            ),
+            (.epg, EPGPersistenceSinkError.duplicateChannelID, "重复的频道 ID"),
+        ]
+
+        for (resource, injectedError, expectedSubstring) in cases {
+            let repository = RepositorySpy(profiles: [makeProfile()])
+            let downloader = FakeRemoteDownloader(
+                data: [:],
+                failures: [resource: .error(injectedError)]
+            )
+            let coordinator = makeCoordinator(repository: repository, downloader: downloader)
+
+            let outcomes = await coordinator.refresh(
+                profileID: profileID,
+                resources: [resource],
+                trigger: .manual
+            )
+            let outcome = try XCTUnwrap(outcomes.first)
+            XCTAssertFalse(outcome.succeeded, expectedSubstring)
+            let message = try XCTUnwrap(outcome.message, expectedSubstring)
+            XCTAssertTrue(message.contains(expectedSubstring), "Expected '\(expectedSubstring)' in '\(message)'")
+            XCTAssertLessThanOrEqual(message.count, 240)
+        }
     }
 
     func testFailureSummaryOmitsTheEntireSourceURL() async throws {
@@ -628,12 +539,11 @@ final class RefreshCoordinatorTests: XCTestCase {
                 trigger: .foreground
             )
         }
-        await probe.waitUntilRecorded()
+        let record = await probe.waitUntilRecorded()
 
-        let record = await probe.value
-        XCTAssertEqual(record?.profileID, profileID)
-        XCTAssertEqual(record?.resource, .playlist)
-        XCTAssertEqual(record?.status, .refreshing)
+        XCTAssertEqual(record.profileID, profileID)
+        XCTAssertEqual(record.resource, .playlist)
+        XCTAssertEqual(record.status, .refreshing)
 
         await downloader.resume(.playlist)
         _ = await refresh.value
@@ -766,7 +676,7 @@ final class RefreshCoordinatorTests: XCTestCase {
                     trigger: .manual
                 )
             }
-            await waitUntil { await downloader.requestedURLs(for: resource) == [oldURL] }
+            await downloader.waitForRequestedURLs(resource: resource, containing: [oldURL])
 
             let retargeted = resource == .playlist
                 ? makeProfile(m3uURL: newURL)
@@ -779,9 +689,7 @@ final class RefreshCoordinatorTests: XCTestCase {
                     trigger: .manual
                 )
             }
-            await waitUntil {
-                Set(await downloader.requestedURLs(for: resource)) == Set([oldURL, newURL])
-            }
+            await downloader.waitForRequestedURLs(resource: resource, containing: [oldURL, newURL])
             await downloader.resume(url: newURL)
             let newOutcomes = await newRefresh.value
             XCTAssertEqual(newOutcomes.first?.succeeded, true)
@@ -833,7 +741,7 @@ final class RefreshCoordinatorTests: XCTestCase {
                 trigger: .manual
             )
         }
-        await waitUntil { await downloader.requestedURLs(for: .playlist) == [oldURL] }
+        await downloader.waitForRequestedURLs(resource: .playlist, containing: [oldURL])
         await repository.replaceProfiles(
             [makeProfile(m3uURL: newURL)],
             activeProfileID: profileID
@@ -849,297 +757,6 @@ final class RefreshCoordinatorTests: XCTestCase {
         let persistedRecords = await persistedProbe.records
         XCTAssertTrue(persistedRecords.isEmpty)
         XCTAssertEqual(snapshot.playlistInstallCount, 0)
-    }
-
-    func testManualRefreshWritesSharedPlaylistAndEPGToEveryMatchingProfile() async throws {
-        let otherID = UUID()
-        let unrelatedID = UUID()
-        var other = makeProfile(id: otherID)
-        other.m3uRefreshInterval = .manual
-        other.epgRefreshInterval = .manual
-        let unrelated = makeProfile(id: unrelatedID,
-            m3uURL: URL(string: "https://different.test/list.m3u")!,
-            epgURL: URL(string: "https://different.test/guide.xml")!)
-        let repository = RepositorySpy(profiles: [makeProfile(), other, unrelated])
-        let downloader = FakeRemoteDownloader(data: [.playlist: validPlaylist(name: "共享频道"), .epg: validEPG()])
-        let terminal = ProfileRefreshNotifications()
-        let started = ProfileRefreshNotifications()
-        let fixedNow = now
-        let coordinator = RefreshCoordinator(repository: repository, downloader: downloader, now: { fixedNow },
-            onPersistedOutcome: { id, outcome in await terminal.record(id, outcome.resource) },
-            onRefreshStarted: { id, resource in await started.record(id, resource) })
-
-        let outcomes = await coordinator.refresh(profileID: profileID, resources: [.playlist, .epg], trigger: .manual)
-
-        XCTAssertTrue(outcomes.allSatisfy(\.succeeded))
-        for resource in RefreshResource.allCases {
-            let count = await downloader.invocationCount(for: resource)
-            XCTAssertEqual(count, 1)
-        }
-        let snapshot = await repository.snapshot()
-        for id in [profileID, otherID] {
-            let updated = try XCTUnwrap(snapshot.profiles.first { $0.id == id })
-            XCTAssertEqual(updated.m3uStatus.lastSuccessAt, now)
-            XCTAssertEqual(updated.epgStatus.lastSuccessAt, now)
-            XCTAssertEqual(updated.m3uStatus.attemptID, outcomes[0].attemptID)
-            XCTAssertEqual(updated.epgStatus.attemptID, outcomes[1].attemptID)
-            XCTAssertEqual(snapshot.channels[id]?.map(\.sourceProfileID), [id])
-            XCTAssertEqual(snapshot.epgChannels[id]?.map(\.id), ["news"])
-        }
-        XCTAssertNotEqual(snapshot.channels[profileID]?.first?.id, snapshot.channels[otherID]?.first?.id)
-        XCTAssertNil(snapshot.channels[unrelatedID])
-        XCTAssertNil(snapshot.epgChannels[unrelatedID])
-        XCTAssertEqual(snapshot.profiles.first { $0.id == unrelatedID }, unrelated)
-        let terminalIDs = await terminal.profileIDs
-        let startedIDs = await started.profileIDs
-        XCTAssertEqual(terminalIDs, Set([profileID, otherID]))
-        XCTAssertEqual(startedIDs, Set([otherID]))
-        await assertTemporaryDownloadsWereDeleted(downloader)
-    }
-
-    func testConcurrentDifferentProfilesShareURLFlightsForBothResources() async {
-        let otherID = UUID()
-        let repository = RepositorySpy(profiles: [makeProfile(), makeProfile(id: otherID)])
-        let downloader = FakeRemoteDownloader(data: [.playlist: validPlaylist(name: "共享"), .epg: validEPG()],
-            delay: .milliseconds(100))
-        let coordinator = makeCoordinator(repository: repository, downloader: downloader)
-        let firstID = profileID
-        async let first = coordinator.refresh(profileID: firstID, resources: [.playlist, .epg], trigger: .manual)
-        async let second = coordinator.refresh(profileID: otherID, resources: [.playlist, .epg], trigger: .foreground)
-        let results = await (first, second)
-        XCTAssertEqual(results.0, results.1)
-        XCTAssertTrue(results.0.allSatisfy(\.succeeded))
-        for resource in RefreshResource.allCases {
-            let count = await downloader.invocationCount(for: resource)
-            XCTAssertEqual(count, 1)
-        }
-        let snapshot = await repository.snapshot()
-        XCTAssertEqual(snapshot.playlistInstallCount, 2)
-        XCTAssertEqual(snapshot.epgInstallCount, 2)
-    }
-
-    func testSharedFailurePreservesBothSnapshotsAndWritesBothStatuses() async {
-        let otherID = UUID()
-        let epg = [EPGChannel(id: "old", displayNames: ["旧节目"], iconURL: nil)]
-        let repository = RepositorySpy(profiles: [makeProfile(), makeProfile(id: otherID)],
-            epgChannels: [profileID: epg, otherID: epg])
-        let downloader = FakeRemoteDownloader(data: [.epg: Data("<tv><channel".utf8)])
-        let coordinator = makeCoordinator(repository: repository, downloader: downloader)
-        let result = await coordinator.refresh(profileID: profileID, resources: [.epg], trigger: .manual)
-        let snapshot = await repository.snapshot()
-        XCTAssertFalse(result[0].succeeded)
-        for profile in snapshot.profiles {
-            XCTAssertEqual(profile.epgStatus.state, .failed)
-            XCTAssertEqual(profile.epgStatus.errorSummary, result[0].message)
-            XCTAssertEqual(snapshot.epgChannels[profile.id], epg)
-        }
-        let count = await downloader.invocationCount(for: .epg)
-        XCTAssertEqual(count, 1)
-    }
-
-    func testRetargetedParticipantDoesNotPreventOtherURLParticipantsFromCommitting() async {
-        for resource in RefreshResource.allCases {
-            let otherID = UUID()
-            let original = makeProfile()
-            let other = makeProfile(id: otherID)
-            let repository = RepositorySpy(profiles: [original, other])
-            let downloader = FakeRemoteDownloader(data: [.playlist: validPlaylist(name: "共享"), .epg: validEPG()],
-                isSuspended: true)
-            let coordinator = makeCoordinator(repository: repository, downloader: downloader)
-            let task = Task { await coordinator.refresh(profileID: profileID, resources: [resource], trigger: .manual) }
-            await waitUntil { await downloader.invocationCount(for: resource) == 1 }
-            let changed = resource == .playlist
-                ? makeProfile(m3uURL: URL(string: "https://changed.test/list.m3u")!)
-                : makeProfile(epgURL: URL(string: "https://changed.test/guide.xml")!)
-            let currentOther = await repository.snapshot().profiles.first { $0.id == otherID }!
-            await repository.replaceProfiles([changed, currentOther], activeProfileID: profileID)
-            await downloader.resume(resource)
-            let result = await task.value
-            let snapshot = await repository.snapshot()
-            XCTAssertFalse(result[0].succeeded)
-            XCTAssertEqual(snapshot.profiles.first { $0.id == profileID }, changed)
-            let status = resource == .playlist ? snapshot.profiles[1].m3uStatus : snapshot.profiles[1].epgStatus
-            XCTAssertEqual(status.state, .succeeded)
-            XCTAssertEqual(status.lastSuccessAt, now)
-        }
-    }
-
-    func testProfileAddedDuringDownloadReceivesSharedResult() async {
-        let repository = RepositorySpy(profiles: [makeProfile()])
-        let downloader = FakeRemoteDownloader(data: [.playlist: validPlaylist(name: "共享")], isSuspended: true)
-        let coordinator = makeCoordinator(repository: repository, downloader: downloader)
-        let task = Task { await coordinator.refresh(profileID: profileID, resources: [.playlist], trigger: .manual) }
-        await waitUntil { await downloader.invocationCount(for: .playlist) == 1 }
-        let current = await repository.snapshot().profiles
-        let newID = UUID()
-        await repository.replaceProfiles(current + [makeProfile(id: newID)], activeProfileID: profileID)
-        await downloader.resume(.playlist)
-        let result = await task.value
-        XCTAssertTrue(result[0].succeeded)
-        let snapshot = await repository.snapshot()
-        XCTAssertEqual(snapshot.channels[newID]?.map(\.sourceProfileID), [newID])
-        XCTAssertEqual(snapshot.profiles.last?.m3uStatus.lastSuccessAt, now)
-    }
-
-    func testCancellingOneProfileWaiterPreservesSharedDownloadForAnotherProfile() async throws {
-        let otherID = UUID()
-        let repository = RepositorySpy(profiles: [makeProfile(), makeProfile(id: otherID)])
-        let downloader = FakeRemoteDownloader(data: [.epg: validEPG()], isSuspended: true)
-        let registrations = ProfileRefreshNotifications()
-        let fixedNow = now
-        let coordinator = RefreshCoordinator(repository: repository, downloader: downloader, now: { fixedNow },
-            waiterRegistrationObserver: { registration in
-                Task { await registrations.record(registration.profileID, registration.resource) }
-            })
-        let first = Task { await coordinator.refresh(profileID: profileID, resources: [.epg], trigger: .manual) }
-        await waitUntil { await downloader.invocationCount(for: .epg) == 1 }
-        let second = Task { await coordinator.refresh(profileID: otherID, resources: [.epg], trigger: .background) }
-        await waitUntil { await registrations.profileIDs.count == 2 }
-        first.cancel()
-        let cancelled = await first.value
-        XCTAssertEqual(cancelled[0].message, "刷新已取消。")
-        let cancellationCount = await downloader.cancellationCount(for: .epg)
-        XCTAssertEqual(cancellationCount, 0)
-        await downloader.resume(.epg)
-        let completed = await second.value
-        XCTAssertTrue(completed[0].succeeded)
-        let snapshot = await repository.snapshot()
-        XCTAssertTrue(snapshot.profiles.allSatisfy { $0.epgStatus.state == .succeeded })
-        let count = await downloader.invocationCount(for: .epg)
-        XCTAssertEqual(count, 1)
-    }
-
-    func testSharedRefreshPersistsIndependentSwiftDataSnapshotsAndProgrammes() async throws {
-        let container = try VPlayerModelContainer.make(inMemory: true)
-        let store = SwiftDataLibraryStore(modelContainer: container)
-        let input = try SourceProfileInput(name: "共享源", m3uURLString: "https://source.test/list.m3u",
-            epgURLString: "https://source.test/guide.xml", m3uRefreshInterval: .daily, epgRefreshInterval: .daily).validated()
-        let first = try await store.createProfile(input, now: now)
-        let second = try await store.createProfile(input, now: now)
-        let epg = Data("""
-            <tv><channel id="news"><display-name>新闻</display-name></channel>
-            <programme channel="news" start="20000101000000 +0000" stop="20000101010000 +0000">
-            <title>共享节目</title></programme></tv>
-            """.utf8)
-        let downloader = FakeRemoteDownloader(data: [.playlist: validPlaylist(name: "共享频道"), .epg: epg])
-        let fixedNow = now
-        let coordinator = RefreshCoordinator(repository: store, downloader: downloader, now: { fixedNow })
-        let outcomes = await coordinator.refresh(profileID: first.id, resources: [.playlist, .epg], trigger: .manual)
-        XCTAssertTrue(outcomes.allSatisfy(\.succeeded))
-        let reader = SwiftDataLibraryStore(modelContainer: container)
-        var channelIDs: [String] = []
-        for id in [first.id, second.id] {
-            let channels = try await reader.channels(profileID: id)
-            XCTAssertEqual(channels.map(\.sourceProfileID), [id])
-            channelIDs.append(try XCTUnwrap(channels.first?.id))
-            let programmes = try await reader.programmes(profileID: id, xmltvChannelID: "news",
-                overlapping: Date(timeIntervalSince1970: 946_684_800)..<Date(timeIntervalSince1970: 946_688_400))
-            XCTAssertEqual(programmes.map(\.title), ["共享节目"])
-        }
-        XCTAssertNotEqual(channelIDs[0], channelIDs[1])
-        let profiles = try await reader.profiles()
-        XCTAssertTrue(profiles.allSatisfy { $0.m3uStatus.state == .succeeded && $0.epgStatus.state == .succeeded })
-        for resource in RefreshResource.allCases {
-            let count = await downloader.invocationCount(for: resource)
-            XCTAssertEqual(count, 1)
-        }
-        try await store.setManualMapping(profileID: first.id, channelID: channelIDs[0], xmltvChannelID: "news")
-        _ = await coordinator.refresh(profileID: second.id, resources: [.epg], trigger: .manual)
-        let retained = try await reader.manualMapping(profileID: first.id, channelID: channelIDs[0])
-        XCTAssertEqual(retained?.xmltvChannelID, "news")
-        let count = await downloader.invocationCount(for: .epg)
-        XCTAssertEqual(count, 2, "一次完成后的显式手动刷新应发起新请求")
-    }
-
-    func testSharedEPGRefreshUpdatesDifferentPlaylistsWithoutRefreshingTheirM3U() async {
-        let otherID = UUID()
-        let first = makeProfile()
-        let other = makeProfile(id: otherID, m3uURL: URL(string: "https://other.test/list.m3u")!)
-        let original = [channel(name: "保留频道")]
-        let repository = RepositorySpy(profiles: [first, other], channels: [profileID: original])
-        let downloader = FakeRemoteDownloader(data: [.epg: validEPG()])
-        let coordinator = makeCoordinator(repository: repository, downloader: downloader)
-        let result = await coordinator.refresh(profileID: profileID, resources: [.epg], trigger: .manual)
-        XCTAssertTrue(result[0].succeeded)
-        let snapshot = await repository.snapshot()
-        XCTAssertEqual(snapshot.channels[profileID], original)
-        XCTAssertEqual(snapshot.profiles[0].m3uStatus, first.m3uStatus)
-        XCTAssertEqual(snapshot.profiles[1].m3uStatus, other.m3uStatus)
-        XCTAssertTrue(snapshot.profiles.allSatisfy { $0.epgStatus.lastSuccessAt == now })
-        let count = await downloader.invocationCount(for: .epg)
-        let playlistCount = await downloader.invocationCount(for: .playlist)
-        XCTAssertEqual(count, 1)
-        XCTAssertEqual(playlistCount, 0)
-    }
-
-    func testOneSharedProfileCommitFailureDoesNotPreventOtherSwiftDataCommit() async throws {
-        let container = try VPlayerModelContainer.make(inMemory: true)
-        let store = SwiftDataLibraryStore(modelContainer: container)
-        let input = try SourceProfileInput(name: "共享源", m3uURLString: "https://source.test/list.m3u",
-            epgURLString: "https://source.test/guide.xml", m3uRefreshInterval: .daily, epgRefreshInterval: .daily).validated()
-        let first = try await store.createProfile(input, now: now)
-        _ = try await store.createProfile(input, now: now.addingTimeInterval(1))
-        let fault = SinglePlaylistCommitFault()
-        let writer = SwiftDataLibraryStore(modelContainer: container, saveFault: { try fault.inject($0) })
-        let downloader = FakeRemoteDownloader(data: [.playlist: validPlaylist(name: "共享频道")])
-        let coordinator = RefreshCoordinator(repository: writer, downloader: downloader)
-        _ = await coordinator.refresh(profileID: first.id, resources: [.playlist], trigger: .manual)
-        let reader = SwiftDataLibraryStore(modelContainer: container)
-        let profiles = try await reader.profiles()
-        XCTAssertEqual(profiles.filter { $0.m3uStatus.state == .succeeded }.count, 1)
-        XCTAssertEqual(profiles.filter { $0.m3uStatus.state == .failed }.count, 1)
-        for profile in profiles {
-            let channels = try await reader.channels(profileID: profile.id)
-            XCTAssertEqual(channels.count, profile.m3uStatus.state == .succeeded ? 1 : 0)
-        }
-        let count = await downloader.invocationCount(for: .playlist)
-        XCTAssertEqual(count, 1)
-    }
-
-    func testProfileJoiningDuringWritebackSharesDownloadAndReceivesItsOwnOutcome() async {
-        let repository = RepositorySpy(profiles: [makeProfile(), makeProfile(id: UUID())])
-        let downloader = FakeRemoteDownloader(data: [.epg: validEPG()])
-        let gate = SharedWritebackGate()
-        let registrations = ProfileRefreshNotifications()
-        let fixedNow = now
-        let coordinator = RefreshCoordinator(repository: repository, downloader: downloader, now: { fixedNow },
-            onPersistedOutcome: { _, _ in await gate.pauseFirstCompletion() },
-            waiterRegistrationObserver: { registration in
-                Task { await registrations.record(registration.profileID, registration.resource) }
-            })
-        let first = Task { await coordinator.refresh(profileID: profileID, resources: [.epg], trigger: .manual) }
-        await waitUntil { await gate.isBlocked }
-        let current = await repository.snapshot().profiles
-        let newID = UUID()
-        await repository.replaceProfiles(current + [makeProfile(id: newID)], activeProfileID: profileID)
-        let joined = Task { await coordinator.refresh(profileID: newID, resources: [.epg], trigger: .manual) }
-        await waitUntil { await registrations.profileIDs.contains(newID) }
-        await gate.release()
-        let result = await first.value
-        let joinedResult = await joined.value
-        XCTAssertTrue(result[0].succeeded)
-        XCTAssertEqual(joinedResult, result)
-        let snapshot = await repository.snapshot()
-        XCTAssertTrue(snapshot.profiles.allSatisfy { $0.epgStatus.lastSuccessAt == now })
-        XCTAssertEqual(snapshot.epgInstallCount, 3)
-        let count = await downloader.invocationCount(for: .epg)
-        XCTAssertEqual(count, 1)
-    }
-
-    func testDifferentAuthenticatedURLsRemainSeparateFlights() async {
-        let otherID = UUID()
-        let firstURL = URL(string: "https://guide.test/epg.xml?token=one")!
-        let secondURL = URL(string: "https://guide.test/epg.xml?token=two")!
-        let repository = RepositorySpy(profiles: [makeProfile(epgURL: firstURL), makeProfile(id: otherID, epgURL: secondURL)])
-        let downloader = FakeRemoteDownloader(data: [.epg: validEPG()], delay: .milliseconds(100))
-        let coordinator = makeCoordinator(repository: repository, downloader: downloader)
-        let firstID = profileID
-        async let first = coordinator.refresh(profileID: firstID, resources: [.epg], trigger: .manual)
-        async let second = coordinator.refresh(profileID: otherID, resources: [.epg], trigger: .manual)
-        let results = await (first, second)
-        XCTAssertTrue((results.0 + results.1).allSatisfy(\.succeeded))
-        let count = await downloader.invocationCount(for: .epg)
-        XCTAssertEqual(count, 2)
     }
 
     private func makeCoordinator(
@@ -1159,8 +776,46 @@ final class RefreshCoordinatorTests: XCTestCase {
         m3uURL: URL = URL(string: "https://example.test/list.m3u")!,
         epgURL: URL = URL(string: "https://example.test/guide.xml")!
     ) -> SourceProfile {
-        SourceProfile(
+        RefreshCoordinatorTestFixtures.makeProfile(
             id: id ?? profileID,
+            m3uURL: m3uURL,
+            epgURL: epgURL
+        )
+    }
+
+    private func channel(name: String) -> Channel {
+        RefreshCoordinatorTestFixtures.channel(profileID: profileID, name: name)
+    }
+
+    private func validPlaylist(name: String) -> Data {
+        RefreshCoordinatorTestFixtures.validPlaylist(name: name)
+    }
+
+    private func validEPG() -> Data {
+        RefreshCoordinatorTestFixtures.validEPG()
+    }
+
+    private func assertTemporaryDownloadsWereDeleted(
+        _ downloader: FakeRemoteDownloader,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) async {
+        await RefreshCoordinatorTestFixtures.assertTemporaryDownloadsWereDeleted(
+            downloader,
+            file: file,
+            line: line
+        )
+    }
+}
+
+enum RefreshCoordinatorTestFixtures {
+    static func makeProfile(
+        id: UUID,
+        m3uURL: URL = URL(string: "https://example.test/list.m3u")!,
+        epgURL: URL = URL(string: "https://example.test/guide.xml")!
+    ) -> SourceProfile {
+        SourceProfile(
+            id: id,
             name: "Home",
             m3uURL: m3uURL,
             epgURL: epgURL,
@@ -1181,7 +836,7 @@ final class RefreshCoordinatorTests: XCTestCase {
         )
     }
 
-    private func channel(name: String) -> Channel {
+    static func channel(profileID: UUID, name: String) -> Channel {
         Channel(
             sourceProfileID: profileID,
             displayName: name,
@@ -1195,7 +850,7 @@ final class RefreshCoordinatorTests: XCTestCase {
         )
     }
 
-    private func validPlaylist(name: String) -> Data {
+    static func validPlaylist(name: String) -> Data {
         Data(
             """
             #EXTM3U
@@ -1205,7 +860,7 @@ final class RefreshCoordinatorTests: XCTestCase {
         )
     }
 
-    private func validEPG() -> Data {
+    static func validEPG() -> Data {
         Data(
             """
             <tv>
@@ -1215,7 +870,8 @@ final class RefreshCoordinatorTests: XCTestCase {
         )
     }
 
-    private func assertTemporaryDownloadsWereDeleted(
+    @MainActor
+    static func assertTemporaryDownloadsWereDeleted(
         _ downloader: FakeRemoteDownloader,
         file: StaticString = #filePath,
         line: UInt = #line
@@ -1228,81 +884,85 @@ final class RefreshCoordinatorTests: XCTestCase {
             line: line
         )
     }
-
-    private func waitUntil(
-        timeout: Duration = .seconds(2),
-        condition: () async -> Bool
-    ) async {
-        let clock = ContinuousClock()
-        let deadline = clock.now.advanced(by: timeout)
-        while !(await condition()), clock.now < deadline {
-            try? await Task.sleep(for: .milliseconds(10))
-        }
-    }
 }
 
-private actor FakeRemoteDownloader: RemoteResourceDownloading {
+actor FakeRemoteDownloader: RemoteResourceDownloading {
     enum Failure: Sendable {
         case connection
         case cancelled
+        case error(any Error)
+    }
+
+    private struct SuspendedEntry {
+        let resource: RefreshResource
+        let url: URL
+        let continuation: CheckedContinuation<Void, any Error>
     }
 
     private let data: [RefreshResource: Data]
     private let dataByURL: [URL: Data]
     private let failures: [RefreshResource: Failure]
     private let failuresByURL: [URL: Failure]
-    private let delay: Duration?
+    private let responseURLByResource: [RefreshResource: URL]
     private let isSuspended: Bool
     private let suspendedURLs: Set<URL>
-    private let cancellationDelay: Duration?
+    private let holdsCancellation: Bool
     private var invocationCounts: [RefreshResource: Int] = [:]
     private var cancellationCounts: [RefreshResource: Int] = [:]
     private var resumedResources: Set<RefreshResource> = []
     private var resumedURLs: Set<URL> = []
+    private var releasedCancellations: Set<RefreshResource> = []
     private var requests: [RemoteResourceRequest] = []
     private var files: [URL] = []
+
+    private var suspendedEntries: [UUID: SuspendedEntry] = [:]
+    private var cancelledTokens: Set<UUID> = []
+    private var invocationWaiters: [RefreshResource: [(target: Int, continuation: CheckedContinuation<Void, Never>)]] = [:]
+    private var urlRequestWaiters: [RefreshResource: [(expected: Set<URL>, continuation: CheckedContinuation<Void, Never>)]] = [:]
+    private var cancellationWaiters: [RefreshResource: [(target: Int, continuation: CheckedContinuation<Void, Never>)]] = [:]
+    private var cancellationHoldContinuations: [RefreshResource: [CheckedContinuation<Void, Never>]] = [:]
 
     init(
         data: [RefreshResource: Data],
         dataByURL: [URL: Data] = [:],
         failures: [RefreshResource: Failure] = [:],
         failuresByURL: [URL: Failure] = [:],
-        delay: Duration? = nil,
+        responseURLByResource: [RefreshResource: URL] = [:],
         isSuspended: Bool = false,
         suspendedURLs: Set<URL> = [],
-        cancellationDelay: Duration? = nil
+        holdsCancellation: Bool = false
     ) {
         self.data = data
         self.dataByURL = dataByURL
         self.failures = failures
         self.failuresByURL = failuresByURL
-        self.delay = delay
+        self.responseURLByResource = responseURLByResource
         self.isSuspended = isSuspended
         self.suspendedURLs = suspendedURLs
-        self.cancellationDelay = cancellationDelay
+        self.holdsCancellation = holdsCancellation
     }
 
     func download(_ request: RemoteResourceRequest) async throws -> DownloadedResource {
-        invocationCounts[request.resource, default: 0] += 1
+        let newCount = invocationCounts[request.resource, default: 0] + 1
+        invocationCounts[request.resource] = newCount
         requests.append(request)
+        notifyInvocationWaiters(for: request.resource, count: newCount)
+        notifyURLRequestWaiters(for: request.resource)
+
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("FakeRemoteDownloader-\(UUID().uuidString)")
         try Data("partial".utf8).write(to: url, options: .atomic)
         files.append(url)
         do {
-            if let delay {
-                try await Task.sleep(for: delay)
-            }
-            while (isSuspended && !resumedResources.contains(request.resource))
-                || (suspendedURLs.contains(request.url) && !resumedURLs.contains(request.url)) {
-                try await Task.sleep(for: .milliseconds(10))
-            }
+            try await waitWhileSuspended(resource: request.resource, url: request.url)
         } catch is CancellationError {
-            cancellationCounts[request.resource, default: 0] += 1
-            if let cancellationDelay {
-                await Task.detached {
-                    try? await Task.sleep(for: cancellationDelay)
-                }.value
+            let newCancelCount = cancellationCounts[request.resource, default: 0] + 1
+            cancellationCounts[request.resource] = newCancelCount
+            notifyCancellationWaiters(for: request.resource, count: newCancelCount)
+            if holdsCancellation, !releasedCancellations.contains(request.resource) {
+                await withCheckedContinuation { continuation in
+                    cancellationHoldContinuations[request.resource, default: []].append(continuation)
+                }
             }
             try? FileManager.default.removeItem(at: url)
             throw CancellationError()
@@ -1316,6 +976,9 @@ private actor FakeRemoteDownloader: RemoteResourceDownloading {
         case .cancelled:
             try? FileManager.default.removeItem(at: url)
             throw RemoteDownloadError.cancelled
+        case let .error(injected):
+            try? FileManager.default.removeItem(at: url)
+            throw injected
         case nil:
             break
         }
@@ -1325,7 +988,9 @@ private actor FakeRemoteDownloader: RemoteResourceDownloading {
         }
         try payload.write(to: url, options: .atomic)
         return DownloadedResource(
-            temporaryFileURL: url, byteCount: Int64(payload.count), responseURL: request.url
+            temporaryFileURL: url,
+            byteCount: Int64(payload.count),
+            responseURL: responseURLByResource[request.resource] ?? request.url
         )
     }
 
@@ -1337,12 +1002,52 @@ private actor FakeRemoteDownloader: RemoteResourceDownloading {
         cancellationCounts[resource, default: 0]
     }
 
+    func waitForInvocation(resource: RefreshResource, count: Int) async {
+        if invocationCounts[resource, default: 0] >= count { return }
+        await withCheckedContinuation { continuation in
+            invocationWaiters[resource, default: []].append((count, continuation))
+        }
+    }
+
+    func waitForRequestedURLs(resource: RefreshResource, containing expected: Set<URL>) async {
+        let current = Set(requestedURLs(for: resource))
+        if expected.isSubset(of: current) { return }
+        await withCheckedContinuation { continuation in
+            urlRequestWaiters[resource, default: []].append((expected, continuation))
+        }
+    }
+
+    func waitForCancellation(resource: RefreshResource, count: Int) async {
+        if cancellationCounts[resource, default: 0] >= count { return }
+        await withCheckedContinuation { continuation in
+            cancellationWaiters[resource, default: []].append((count, continuation))
+        }
+    }
+
     func resume(_ resource: RefreshResource) {
         resumedResources.insert(resource)
+        let matching = suspendedEntries.filter { $0.value.resource == resource }
+        for (token, entry) in matching {
+            suspendedEntries.removeValue(forKey: token)
+            entry.continuation.resume()
+        }
     }
 
     func resume(url: URL) {
         resumedURLs.insert(url)
+        let matching = suspendedEntries.filter { $0.value.url == url }
+        for (token, entry) in matching {
+            suspendedEntries.removeValue(forKey: token)
+            entry.continuation.resume()
+        }
+    }
+
+    func releaseCancellation(_ resource: RefreshResource) {
+        releasedCancellations.insert(resource)
+        let waiting = cancellationHoldContinuations.removeValue(forKey: resource) ?? []
+        for continuation in waiting {
+            continuation.resume()
+        }
     }
 
     func requestedURLs(for resource: RefreshResource) -> [URL] {
@@ -1352,30 +1057,136 @@ private actor FakeRemoteDownloader: RemoteResourceDownloading {
     func producedFiles() -> [URL] {
         files
     }
-}
 
-private actor OutcomeProbe {
-    private(set) var value: [RefreshOutcome]?
+    private func waitWhileSuspended(resource: RefreshResource, url: URL) async throws {
+        let token = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+                if Task.isCancelled || cancelledTokens.remove(token) != nil {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                let blockedByResource = isSuspended && !resumedResources.contains(resource)
+                let blockedByURL = suspendedURLs.contains(url) && !resumedURLs.contains(url)
+                guard blockedByResource || blockedByURL else {
+                    continuation.resume()
+                    return
+                }
+                suspendedEntries[token] = SuspendedEntry(
+                    resource: resource,
+                    url: url,
+                    continuation: continuation
+                )
+            }
+        } onCancel: {
+            Task { await self.cancelSuspendedDownload(token: token) }
+        }
+    }
 
-    func record(_ outcomes: [RefreshOutcome]) {
-        value = outcomes
+    private func cancelSuspendedDownload(token: UUID) {
+        if let entry = suspendedEntries.removeValue(forKey: token) {
+            entry.continuation.resume(throwing: CancellationError())
+        } else {
+            cancelledTokens.insert(token)
+        }
+    }
+
+    private func notifyInvocationWaiters(for resource: RefreshResource, count: Int) {
+        guard var waiters = invocationWaiters[resource] else { return }
+        var remaining: [(target: Int, continuation: CheckedContinuation<Void, Never>)] = []
+        for waiter in waiters {
+            if count >= waiter.target {
+                waiter.continuation.resume()
+            } else {
+                remaining.append(waiter)
+            }
+        }
+        waiters = remaining
+        invocationWaiters[resource] = waiters.isEmpty ? nil : waiters
+    }
+
+    private func notifyURLRequestWaiters(for resource: RefreshResource) {
+        guard var waiters = urlRequestWaiters[resource] else { return }
+        let current = Set(requestedURLs(for: resource))
+        var remaining: [(expected: Set<URL>, continuation: CheckedContinuation<Void, Never>)] = []
+        for waiter in waiters {
+            if waiter.expected.isSubset(of: current) {
+                waiter.continuation.resume()
+            } else {
+                remaining.append(waiter)
+            }
+        }
+        waiters = remaining
+        urlRequestWaiters[resource] = waiters.isEmpty ? nil : waiters
+    }
+
+    private func notifyCancellationWaiters(for resource: RefreshResource, count: Int) {
+        guard var waiters = cancellationWaiters[resource] else { return }
+        var remaining: [(target: Int, continuation: CheckedContinuation<Void, Never>)] = []
+        for waiter in waiters {
+            if count >= waiter.target {
+                waiter.continuation.resume()
+            } else {
+                remaining.append(waiter)
+            }
+        }
+        waiters = remaining
+        cancellationWaiters[resource] = waiters.isEmpty ? nil : waiters
     }
 }
 
-private actor PersistedOutcomeProbe {
+actor OutcomeProbe {
+    private(set) var value: [RefreshOutcome]?
+    private var waiters: [CheckedContinuation<[RefreshOutcome], Never>] = []
+
+    func record(_ outcomes: [RefreshOutcome]) {
+        value = outcomes
+        let pending = waiters
+        waiters.removeAll()
+        for waiter in pending {
+            waiter.resume(returning: outcomes)
+        }
+    }
+
+    func waitUntilRecorded() async -> [RefreshOutcome] {
+        if let value { return value }
+        return await withCheckedContinuation { continuation in
+            waiters.append(continuation)
+        }
+    }
+}
+
+actor PersistedOutcomeProbe {
     struct Record: Sendable {
         let outcome: RefreshOutcome
         let observedStatus: RefreshState?
     }
 
     private(set) var records: [Record] = []
+    private var waiters: [(target: Int, continuation: CheckedContinuation<Void, Never>)] = []
 
     func record(outcome: RefreshOutcome, observedStatus: RefreshState?) {
         records.append(Record(outcome: outcome, observedStatus: observedStatus))
+        var remaining: [(target: Int, continuation: CheckedContinuation<Void, Never>)] = []
+        for waiter in waiters {
+            if records.count >= waiter.target {
+                waiter.continuation.resume()
+            } else {
+                remaining.append(waiter)
+            }
+        }
+        waiters = remaining
+    }
+
+    func waitUntilCount(_ expected: Int) async {
+        if records.count >= expected { return }
+        await withCheckedContinuation { continuation in
+            waiters.append((expected, continuation))
+        }
     }
 }
 
-private actor PersistedRefreshStartProbe {
+actor PersistedRefreshStartProbe {
     struct Record: Sendable {
         let profileID: UUID
         let resource: RefreshResource
@@ -1383,23 +1194,31 @@ private actor PersistedRefreshStartProbe {
     }
 
     private(set) var value: Record?
+    private var waiters: [CheckedContinuation<Record, Never>] = []
 
     func save(profileID: UUID, resource: RefreshResource, status: RefreshState?) {
-        value = Record(profileID: profileID, resource: resource, status: status)
+        let record = Record(profileID: profileID, resource: resource, status: status)
+        value = record
+        let pending = waiters
+        waiters.removeAll()
+        for waiter in pending {
+            waiter.resume(returning: record)
+        }
     }
 
-    func waitUntilRecorded() async {
-        while value == nil {
-            await Task.yield()
+    func waitUntilRecorded() async -> Record {
+        if let value { return value }
+        return await withCheckedContinuation { continuation in
+            waiters.append(continuation)
         }
     }
 }
 
-private struct LeakyDownloadError: Error, CustomStringConvertible, Sendable {
+struct LeakyDownloadError: Error, CustomStringConvertible, Sendable {
     let description: String
 }
 
-private extension RepositorySpy.Event {
+extension RepositorySpy.Event {
     var resource: RefreshResource? {
         switch self {
         case .installPlaylist:
@@ -1412,33 +1231,4 @@ private extension RepositorySpy.Event {
             resource
         }
     }
-}
-
-private actor ProfileRefreshNotifications {
-    private(set) var profileIDs: Set<UUID> = []
-    func record(_ profileID: UUID, _ resource: RefreshResource) { profileIDs.insert(profileID) }
-}
-
-private final class SinglePlaylistCommitFault: @unchecked Sendable {
-    private let lock = NSLock()
-    private var armed = true
-    func inject(_ phase: LibraryStoreSavePhase) throws {
-        try lock.withLock {
-            guard phase == .playlistPointer, armed else { return }
-            armed = false
-            throw NSError(domain: "SharedProfileCommit", code: 1)
-        }
-    }
-}
-
-private actor SharedWritebackGate {
-    private var hasBlocked = false
-    private var continuation: CheckedContinuation<Void, Never>?
-    var isBlocked: Bool { continuation != nil }
-    func pauseFirstCompletion() async {
-        guard !hasBlocked else { return }
-        hasBlocked = true
-        await withCheckedContinuation { continuation = $0 }
-    }
-    func release() { continuation?.resume(); continuation = nil }
 }

@@ -9,68 +9,6 @@ import XCTest
 @testable import VPlayerPlayback
 
 final class CompressedAudioAssemblerTests: XCTestCase {
-    func testScriptedParserHandleKeepsScriptsWithoutRetainingFactory() throws {
-        let tracks = try AssemblerTestFixtures.audioTracks(codec: .ac3, extradata: Data())
-        weak var releasedFactory: ScriptedFFmpegParserFactory?
-        var retainedHandle: ScriptedFFmpegParserHandle?
-        do {
-            let factory = ScriptedFFmpegParserFactory(
-                pushScript: { _, _, _, _, _, _ in
-                    throw PlaybackCoreError.audioFormatDescription(-1_234)
-                },
-                drainScript: { _, _ in throw PlaybackCoreError.audioFallbackDecode(-5_678) }
-            )
-            releasedFactory = factory
-            _ = try factory.makeParser(
-                configuration: FFmpegParserConfiguration(audio: try XCTUnwrap(tracks.audio)),
-                receiver: { _ in }
-            )
-            retainedHandle = try XCTUnwrap(factory.handles.first)
-        }
-        XCTAssertNil(releasedFactory, "外部 handle 可继续使用脚本，但不能阻止 factory 释放")
-        let handle = try XCTUnwrap(retainedHandle)
-        XCTAssertThrowsError(try handle.push(Data([0x01]), pts: 0, dts: nil, duration: nil)) {
-            XCTAssertEqual($0 as? PlaybackCoreError, .audioFormatDescription(-1_234))
-        }
-        XCTAssertThrowsError(try handle.drain()) {
-            XCTAssertEqual($0 as? PlaybackCoreError, .audioFallbackDecode(-5_678))
-        }
-    }
-
-    func testAC3WriterFixtureReleasesCoordinatorAndApplicationChargeAfterScope() throws {
-        let ledger = PlaybackApplicationChargeLedger.shared
-        // Keep the sampled allocation identities charged while unrelated native
-        // owners from earlier tests finish. These aliases add no new charge and
-        // cannot hide a leaked allocation belonging to this fixture.
-        let baseline = try ledger.retainCurrentAllocationsForTesting()
-        defer {
-            baseline.reservations.forEach(ledger.release)
-            XCTAssertEqual(ledger.snapshot(ownedBy: baseline.reservations).registeredReservationCount, 0)
-        }
-        let retainedBaseline = ledger.snapshot(ownedBy: baseline.reservations)
-        XCTAssertTrue(retainedBaseline.allReservationsRegistered)
-        XCTAssertEqual(retainedBaseline.chargedBytes + ledger.fixedBookkeepingChargeBytes,
-                       baseline.chargedBytes)
-        weak var releasedHarness: Task17AC3Harness?
-        weak var releasedCoordinator: AudioServiceSemanticCoordinator?
-        weak var releasedEscrow: AudioServiceApplicationEscrow?
-        do {
-            let harness = try Task17AC3Harness(seed: 94_001)
-            releasedHarness = harness
-            releasedCoordinator = harness.coordinator
-            releasedEscrow = try XCTUnwrap(harness.coordinator.audioServiceLeaseState.applicationEscrow)
-            _ = try harness.makeAccessUnit(presentationTimeStamp: .zero)
-            XCTAssertEqual(ledger.chargedBytes,
-                           baseline.chargedBytes + AudioServiceLeaseState.maximumRetainedStructureChargeBytes,
-                           "The real coordinator must own its exact prepaid application charge")
-        }
-        XCTAssertNil(releasedHarness, "parser 脚本不能在 fixture scope 结束后保留 harness")
-        XCTAssertNil(releasedCoordinator, "scope 结束后应释放 coordinator 及其固定预付额度")
-        XCTAssertNil(releasedEscrow, "The fixture's charged escrow must be released, not offset by another owner")
-        XCTAssertEqual(ledger.snapshot(ownedBy: baseline.reservations), retainedBaseline)
-        XCTAssertEqual(ledger.chargedBytes, baseline.chargedBytes, "下一测试必须可以复用 application 容量")
-    }
-
     func testGenerationRebindDropsLateAudioParserCallbackAndRebuildsAtNextPush() throws {
         let codec = VPlayerPlayback.AudioCodec.mp3
         let payload = AssemblerTestFixtures.syntheticMPEGFrame(codec: codec)

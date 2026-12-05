@@ -41,7 +41,7 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.vplayer.core
-        MARKETING_VERSION: "2.1.3"
+        MARKETING_VERSION: "2.1.4"
         CURRENT_PROJECT_VERSION: "1"
         DEFINES_MODULE: true
         GENERATE_INFOPLIST_FILE: true
@@ -83,7 +83,7 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.vplayer.playback
-        MARKETING_VERSION: "2.1.3"
+        MARKETING_VERSION: "2.1.4"
         CURRENT_PROJECT_VERSION: "1"
         DEFINES_MODULE: YES
         GENERATE_INFOPLIST_FILE: true
@@ -109,7 +109,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.vforce.vplayer
         PRODUCT_NAME: VPlayer
-        MARKETING_VERSION: "2.1.3"
+        MARKETING_VERSION: "2.1.4"
         CURRENT_PROJECT_VERSION: "1"
         INFOPLIST_FILE: Sources/VPlayerApp/Resources/Info.plist
         ASSETCATALOG_COMPILER_APPICON_NAME: "App Icon & Top Shelf Image"
@@ -209,7 +209,7 @@ targets:
         PRODUCT_NAME: VPlayerCore
         PRODUCT_MODULE_NAME: VPlayerCore
         PRODUCT_BUNDLE_IDENTIFIER: com.vplayer.core.ios
-        MARKETING_VERSION: "2.1.3"
+        MARKETING_VERSION: "2.1.4"
         CURRENT_PROJECT_VERSION: "1"
         DEFINES_MODULE: true
         GENERATE_INFOPLIST_FILE: true
@@ -255,7 +255,7 @@ targets:
         PRODUCT_NAME: VPlayerPlayback
         PRODUCT_MODULE_NAME: VPlayerPlayback
         PRODUCT_BUNDLE_IDENTIFIER: com.vplayer.playback.ios
-        MARKETING_VERSION: "2.1.3"
+        MARKETING_VERSION: "2.1.4"
         CURRENT_PROJECT_VERSION: "1"
         DEFINES_MODULE: YES
         GENERATE_INFOPLIST_FILE: true
@@ -311,7 +311,7 @@ targets:
         PRODUCT_NAME: VPlayer
         PRODUCT_MODULE_NAME: VPlayer
         PRODUCT_BUNDLE_IDENTIFIER: com.vforce.vplayer
-        MARKETING_VERSION: "2.1.3"
+        MARKETING_VERSION: "2.1.4"
         CURRENT_PROJECT_VERSION: "1"
         TARGETED_DEVICE_FAMILY: "1"
         SUPPORTS_MACCATALYST: false
@@ -327,12 +327,8 @@ targets:
       - path: Tests/VPlayeriOSTests
       - path: Tests/VPlayerTests
         excludes:
-          - ProjectConfigurationTests.swift
           - VPlayerAppStartupTests.swift
-          - ReducedResourceUsageTests.swift
-          - AppModelTests.swift
-          - RefreshLifecycleTests.swift
-          - SourceProfileURLPresentationTests.swift
+          - TVChannelProgrammeLayoutTests.swift
           - Playback/DisplayCriteriaControllerTests.swift
           - Playback/PlaybackPresentationContextTests.swift
       - path: Tests/Fixtures/Video
@@ -406,7 +402,7 @@ targets:
         PRODUCT_NAME: VPlayerCore
         PRODUCT_MODULE_NAME: VPlayerCore
         PRODUCT_BUNDLE_IDENTIFIER: com.vplayer.core.macos
-        MARKETING_VERSION: "2.1.3"
+        MARKETING_VERSION: "2.1.4"
         CURRENT_PROJECT_VERSION: "1"
         GENERATE_INFOPLIST_FILE: true
         DEFINES_MODULE: true
@@ -452,7 +448,7 @@ targets:
         PRODUCT_NAME: VPlayerPlayback
         PRODUCT_MODULE_NAME: VPlayerPlayback
         PRODUCT_BUNDLE_IDENTIFIER: com.vplayer.playback.macos
-        MARKETING_VERSION: "2.1.3"
+        MARKETING_VERSION: "2.1.4"
         CURRENT_PROJECT_VERSION: "1"
         GENERATE_INFOPLIST_FILE: true
         DEFINES_MODULE: true
@@ -514,7 +510,7 @@ targets:
         PRODUCT_NAME: VPlayer
         PRODUCT_MODULE_NAME: VPlayer
         PRODUCT_BUNDLE_IDENTIFIER: com.vforce.vplayer
-        MARKETING_VERSION: "2.1.3"
+        MARKETING_VERSION: "2.1.4"
         CURRENT_PROJECT_VERSION: "1"
         INFOPLIST_FILE: Sources/VPlayerMacOSApp/Resources/Info.plist
         CODE_SIGN_ENTITLEMENTS: Sources/VPlayerMacOSApp/Resources/VPlayer.entitlements
@@ -533,16 +529,51 @@ targets:
       - path: Tests/VPlayerTests/DomainTests.swift
       - path: Tests/VPlayerTests/M3UParserTests.swift
       - path: Tests/VPlayerTests/XMLTVParserTests.swift
+      - path: Tests/VPlayerTests/XMLTVTimeAndIDTests.swift
       - path: Tests/VPlayerTests/EPGMatcherTests.swift
+      - path: Tests/VPlayerTests/EPGCoverageNoticeTests.swift
       - path: Tests/VPlayerTests/RefreshSchedulePlannerTests.swift
       - path: Tests/VPlayerTests/RefreshCoordinatorTests.swift
-      - path: Tests/VPlayerTests/SwiftDataLibraryStoreTests.swift
-      - path: Tests/VPlayerTests/RefreshLifecycleTests.swift
+      - path: Tests/VPlayerTests/RefreshCoordinatorSharedFlightTests.swift
+      - path: Tests/VPlayerTests/ForegroundRefreshDriverTests.swift
+      - path: Tests/VPlayerTests/BackgroundRefreshRegistrarTests.swift
+      - path: Tests/VPlayerTests/SwiftDataLibraryStoreCRUDTests.swift
+      - path: Tests/VPlayerTests/SwiftDataEPGStagingTests.swift
+      - path: Tests/VPlayerTests/SwiftDataRefreshCommitTests.swift
+      - path: Tests/VPlayerTests/SourceProfileMirrorTests.swift
+      - path: Tests/VPlayerTests/VPlayerModelContainerTests.swift
+      - path: Tests/VPlayerTests/CommittedLibraryObservationTests.swift
+      - path: Tests/VPlayerTests/CommittedLibrarySnapshotTests.swift
+      - path: Tests/VPlayerTests/URLSessionBoundedDownloaderTests.swift
+      - path: Tests/VPlayerTests/NetworkFailureMapperTests.swift
       - path: Tests/VPlayerTests/Support/RepositorySpy.swift
+      - path: Tests/VPlayerTests/Support/SwiftDataStoreTestHelpers.swift
+      - path: Tests/VPlayerTests/Support/StubURLProtocol.swift
+      - path: Tests/VPlayerTests/Support/AppModelRefreshTestSupport.swift
+      - path: Tests/VPlayerTests/AppBundleComplianceTests.swift
+      - path: Tests/VPlayerTests/AppLaunchAndBootstrapTests.swift
+      - path: Tests/VPlayerTests/AppModelEditorErrorTests.swift
+      - path: Tests/VPlayerTests/AppModelLibraryObservationTests.swift
+      - path: Tests/VPlayerTests/AppModelLibraryReloadTests.swift
+      - path: Tests/VPlayerTests/AppModelMutationLaneTests.swift
+      - path: Tests/VPlayerTests/AppModelProfileManagementTests.swift
+      - path: Tests/VPlayerTests/AppModelRefreshOverlayTests.swift
+      - path: Tests/VPlayerTests/AppModelProgrammeWindowTests.swift
+      - path: Tests/VPlayerTests/ChannelLogoCacheTests.swift
+      - path: Tests/VPlayerTests/ChannelLogoDataLoaderTests.swift
+      - path: Tests/VPlayerTests/ChannelLogoDiskCacheTests.swift
+      - path: Tests/VPlayerTests/ChannelLogoImageDecoderTests.swift
+      - path: Tests/VPlayerTests/ChannelProgrammePresentationTests.swift
       - path: Tests/VPlayerTests/ChannelSectionsTests.swift
-      - path: Tests/VPlayerTests/Playback/MediaCodecTests.swift
+      - path: Tests/VPlayerTests/ForegroundRefreshReducedResourceTests.swift
+      - path: Tests/VPlayerTests/NowPlayingIntegrationTests.swift
+      - path: Tests/VPlayerTests/PlaybackMediaInformationPresentationTests.swift
+      - path: Tests/VPlayerTests/PlayerPresentationPoliciesTests.swift
+      - path: Tests/VPlayerTests/SourceProfilePresentationTests.swift
+      - path: Tests/VPlayerTests/Playback/MediaTrackMetadataTests.swift
       - path: Tests/VPlayerTests/Playback/MediaTimestampTests.swift
       - path: Tests/VPlayerTests/Playback/BoundedMediaQueueTests.swift
+      - path: Tests/VPlayerTests/Playback/CompressedVideoReservoirTests.swift
       - path: Tests/VPlayerTests/PlaybackSupport/PlaybackFakeMedia.swift
       - path: Tests/VPlayerTests/Playback/MediaGenerationTests.swift
       - path: Tests/VPlayerTests/Playback/HLS/HTTPRangeTests.swift
@@ -552,6 +583,9 @@ targets:
         type: folder
         buildPhase: resources
       - path: Tests/Fixtures/epg
+        type: folder
+        buildPhase: resources
+      - path: Tests/Fixtures/Images
         type: folder
         buildPhase: resources
     dependencies:
@@ -617,16 +651,51 @@ targets:
       - path: Tests/VPlayerTests/DomainTests.swift
       - path: Tests/VPlayerTests/M3UParserTests.swift
       - path: Tests/VPlayerTests/XMLTVParserTests.swift
+      - path: Tests/VPlayerTests/XMLTVTimeAndIDTests.swift
       - path: Tests/VPlayerTests/EPGMatcherTests.swift
+      - path: Tests/VPlayerTests/EPGCoverageNoticeTests.swift
       - path: Tests/VPlayerTests/RefreshSchedulePlannerTests.swift
       - path: Tests/VPlayerTests/RefreshCoordinatorTests.swift
-      - path: Tests/VPlayerTests/SwiftDataLibraryStoreTests.swift
-      - path: Tests/VPlayerTests/RefreshLifecycleTests.swift
+      - path: Tests/VPlayerTests/RefreshCoordinatorSharedFlightTests.swift
+      - path: Tests/VPlayerTests/ForegroundRefreshDriverTests.swift
+      - path: Tests/VPlayerTests/BackgroundRefreshRegistrarTests.swift
+      - path: Tests/VPlayerTests/SwiftDataLibraryStoreCRUDTests.swift
+      - path: Tests/VPlayerTests/SwiftDataEPGStagingTests.swift
+      - path: Tests/VPlayerTests/SwiftDataRefreshCommitTests.swift
+      - path: Tests/VPlayerTests/SourceProfileMirrorTests.swift
+      - path: Tests/VPlayerTests/VPlayerModelContainerTests.swift
+      - path: Tests/VPlayerTests/CommittedLibraryObservationTests.swift
+      - path: Tests/VPlayerTests/CommittedLibrarySnapshotTests.swift
+      - path: Tests/VPlayerTests/URLSessionBoundedDownloaderTests.swift
+      - path: Tests/VPlayerTests/NetworkFailureMapperTests.swift
       - path: Tests/VPlayerTests/Support/RepositorySpy.swift
+      - path: Tests/VPlayerTests/Support/SwiftDataStoreTestHelpers.swift
+      - path: Tests/VPlayerTests/Support/StubURLProtocol.swift
+      - path: Tests/VPlayerTests/Support/AppModelRefreshTestSupport.swift
+      - path: Tests/VPlayerTests/AppBundleComplianceTests.swift
+      - path: Tests/VPlayerTests/AppLaunchAndBootstrapTests.swift
+      - path: Tests/VPlayerTests/AppModelEditorErrorTests.swift
+      - path: Tests/VPlayerTests/AppModelLibraryObservationTests.swift
+      - path: Tests/VPlayerTests/AppModelLibraryReloadTests.swift
+      - path: Tests/VPlayerTests/AppModelMutationLaneTests.swift
+      - path: Tests/VPlayerTests/AppModelProfileManagementTests.swift
+      - path: Tests/VPlayerTests/AppModelRefreshOverlayTests.swift
+      - path: Tests/VPlayerTests/AppModelProgrammeWindowTests.swift
+      - path: Tests/VPlayerTests/ChannelLogoCacheTests.swift
+      - path: Tests/VPlayerTests/ChannelLogoDataLoaderTests.swift
+      - path: Tests/VPlayerTests/ChannelLogoDiskCacheTests.swift
+      - path: Tests/VPlayerTests/ChannelLogoImageDecoderTests.swift
+      - path: Tests/VPlayerTests/ChannelProgrammePresentationTests.swift
       - path: Tests/VPlayerTests/ChannelSectionsTests.swift
-      - path: Tests/VPlayerTests/Playback/MediaCodecTests.swift
+      - path: Tests/VPlayerTests/ForegroundRefreshReducedResourceTests.swift
+      - path: Tests/VPlayerTests/NowPlayingIntegrationTests.swift
+      - path: Tests/VPlayerTests/PlaybackMediaInformationPresentationTests.swift
+      - path: Tests/VPlayerTests/PlayerPresentationPoliciesTests.swift
+      - path: Tests/VPlayerTests/SourceProfilePresentationTests.swift
+      - path: Tests/VPlayerTests/Playback/MediaTrackMetadataTests.swift
       - path: Tests/VPlayerTests/Playback/MediaTimestampTests.swift
       - path: Tests/VPlayerTests/Playback/BoundedMediaQueueTests.swift
+      - path: Tests/VPlayerTests/Playback/CompressedVideoReservoirTests.swift
       - path: Tests/VPlayerTests/PlaybackSupport/PlaybackFakeMedia.swift
       - path: Tests/VPlayerTests/Playback/MediaGenerationTests.swift
       - path: Tests/VPlayerTests/Playback/HLS/HTTPRangeTests.swift
@@ -636,6 +705,9 @@ targets:
         type: folder
         buildPhase: resources
       - path: Tests/Fixtures/epg
+        type: folder
+        buildPhase: resources
+      - path: Tests/Fixtures/Images
         type: folder
         buildPhase: resources
     dependencies:
@@ -653,6 +725,58 @@ targets:
         TEST_HOST: ""
         BUNDLE_LOADER: ""
         SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) VPLAYER_MACOS_HEADLESS_TESTS"
+  VPlayerMacOSE2ETests:
+    type: bundle.unit-test
+    platform: macOS
+    deploymentTarget: "27.0"
+    sources:
+      - path: Sources/VPlayerMacOSApp
+        excludes:
+          - VPlayerMacOSApp.swift
+          - Resources
+      - path: Sources/VPlayerApp/AppDependencies.swift
+      - path: Sources/VPlayerApp/AppLaunchConfiguration.swift
+      - path: Sources/VPlayerApp/AppModel.swift
+      - path: Sources/VPlayerApp/ChannelLogoDataLoader.swift
+      - path: Sources/VPlayerApp/ChannelLogoDiskCache.swift
+      - path: Sources/VPlayerApp/ChannelLogoImageDecoder.swift
+      - path: Sources/VPlayerApp/LibraryChangeSignal.swift
+      - path: Sources/VPlayerApp/Lifecycle
+      - path: Sources/VPlayerApp/Player/AcceptancePlaybackStatePresentation.swift
+      - path: Sources/VPlayerApp/Player/FullScreenPlayerViewModel.swift
+      - path: Sources/VPlayerApp/Player/PlaybackMediaInformationPresentation.swift
+      - path: Sources/VPlayerApp/Player/PlaybackNowPlayingCoordinator.swift
+      - path: Sources/VPlayerApp/Player/PictureInPictureCoordinator.swift
+      - path: Sources/VPlayerApp/Player/PlayerChannelPresentation.swift
+      - path: Sources/VPlayerApp/Player/PlayerPresentationPolicies.swift
+      - path: Sources/VPlayerApp/Player/UITestPlaybackEngine.swift
+      - path: Sources/VPlayerApp/Settings/ChannelBrowsingSettingsStore.swift
+      - path: Sources/VPlayerApp/Settings/PlaybackSettingsView.swift
+      - path: Sources/VPlayerApp/Views/ChannelEPGMappingView.swift
+      - path: Sources/VPlayerApp/Views/ChannelLogoView.swift
+      - path: Sources/VPlayerApp/Views/ChannelProgrammePresentation.swift
+      - path: Sources/VPlayerApp/Views/ChannelSections.swift
+      - path: Sources/VPlayerApp/Views/EPGCoverageNotice.swift
+      - path: Sources/VPlayerApp/Views/SourceProfilePresentation.swift
+      - path: Sources/VPlayerApp/Views/SourceProfileValidationMessage.swift
+      - path: Sources/VPlayerApp/Resources/PrivacyInfo.xcprivacy
+        buildPhase: resources
+      - path: Tests/VPlayerE2ETests
+    dependencies:
+      - target: VPlayerCoreMacOS
+      - target: VPlayerPlaybackMacOS
+      - sdk: NowPlaying.framework
+      - sdk: CryptoKit.framework
+      - sdk: AVKit.framework
+    settings:
+      base:
+        ARCHS: arm64
+        PRODUCT_BUNDLE_IDENTIFIER: com.vplayer.tests.macos.e2e
+        GENERATE_INFOPLIST_FILE: true
+        INFOPLIST_FILE: ""
+        TEST_HOST: ""
+        BUNDLE_LOADER: ""
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) VPLAYER_MACOS_HEADLESS_TESTS VPLAYER_E2E_TESTS"
 schemes:
   VPlayerMacOSHeadless:
     build:
@@ -662,6 +786,18 @@ schemes:
       gatherCoverageData: false
       targets:
         - name: VPlayerMacOSHeadlessTests
+          parallelizable: false
+  VPlayerMacOSE2E:
+    build:
+      targets:
+        VPlayerMacOSE2ETests: [test]
+    test:
+      gatherCoverageData: false
+      testPlans:
+        - path: VPlayerE2E.xctestplan
+          defaultPlan: true
+      targets:
+        - name: VPlayerMacOSE2ETests
           parallelizable: false
   VPlayerMacOS:
     build:
