@@ -33,6 +33,7 @@ enum PlaybackCoreError: Error, Sendable, Equatable {
     case demuxRead(Int32)
     case ffmpegFailure(kind: FFmpegFailureKind, stage: FFmpegFailureStage, status: Int32)
     case networkTimeout
+    case localNetworkPermissionDenied(ErrorDiagnosticSnapshot?)
     case unsupportedVideoCodec
     case unsupportedAudioCodec
     case videoFormatDescription(OSStatus)
@@ -60,6 +61,9 @@ extension PlaybackCoreError {
         if let core = error as? Self { return core }
         if let failure = error as? VideoDecoderFailure { return .videoDecoderFailure(failure) }
         if let failure = error as? PlaybackFailure { return .presented(failure) }
+        if let hls = error as? HLSSourceError, hls == .localNetworkPermissionDenied {
+            return .localNetworkPermissionDenied(PlaybackErrorDiagnostics.snapshot(error))
+        }
         return .unexpected(stage: stage, diagnostic: PlaybackErrorDiagnostics.snapshot(error))
     }
 
@@ -83,7 +87,7 @@ extension PlaybackCoreError {
              .videoFormatDescription, .videoDecode, .audioFormatDescription,
              .audioFallbackDecode:
             .chooseAnotherChannel
-        case .demuxOpen, .demuxRead, .networkTimeout, .hardwareDecoderUnavailable,
+        case .demuxOpen, .demuxRead, .networkTimeout, .localNetworkPermissionDenied, .hardwareDecoderUnavailable,
              .videoDecoderTransitionTimeout,
              .videoSampleBuffer, .videoRendererFailed, .audioRendererFailed,
              .renderTextureMapping, .metalCommand, .outputActivationRejected,

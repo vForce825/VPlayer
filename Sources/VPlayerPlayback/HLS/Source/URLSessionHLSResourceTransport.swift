@@ -3,12 +3,15 @@
 // SPDX-FileComment: Apple App Store distribution is additionally permitted by LICENSE.APPSTORE-EXCEPTION.
 
 import Foundation
+import VPlayerCore
 
 public struct URLSessionHLSResourceTransport: HLSResourceTransport {
     private let pool: PooledSourceTransportSession
+    private let localNetworkPreflight: (any LocalNetworkPreflighting)?
 
     public init(makeConfiguration: @escaping @Sendable () -> URLSessionConfiguration = { .ephemeral }) {
         pool = PooledSourceTransportSession(makeConfiguration: makeConfiguration)
+        localNetworkPreflight = SystemLocalNetworkPreflight()
     }
 
     public func fetch(_ request: HLSResourceRequest) async throws -> HLSResourceResponse {
@@ -24,6 +27,13 @@ public struct URLSessionHLSResourceTransport: HLSResourceTransport {
             guard range.offset >= 0, range.length > 0, range.length <= Int64(request.maximumBytes),
                   !range.offset.addingReportingOverflow(range.length).overflow else { throw HLSSourceError.byteLimit }
         }
+        do {
+            try await localNetworkPreflight?.preflight(url: request.url)
+        } catch PlaybackCoreError.localNetworkPermissionDenied {
+            throw HLSSourceError.localNetworkPermissionDenied
+        }
+        try Task.checkCancellation()
+        guard HLSMonotonicClock.now < request.deadline else { throw HLSSourceError.deadline }
         let transfer = BoundedSourceTransfer(
             request: request,
             pool: pool,
@@ -481,7 +491,11 @@ private final class BoundedSourceTransfer: @unchecked Sendable {
             } else if HLSMonotonicClock.now >= request.deadline {
                 finalResult = .failure(HLSSourceError.deadline)
             } else if let error, !stoppedPrefix {
-                finalResult = .failure((error as NSError).code == NSURLErrorTimedOut ? HLSSourceError.deadline : HLSSourceError.network)
+                if NetworkFailureMapper.isLocalPermissionDenial(error, for: request.url) {
+                    finalResult = .failure(HLSSourceError.localNetworkPermissionDenied)
+                } else {
+                    finalResult = .failure((error as NSError).code == NSURLErrorTimedOut ? HLSSourceError.deadline : HLSSourceError.network)
+                }
             } else if let response, let url = response.url {
                 let completeLength = transparentlyDecompressed
                     || response.expectedContentLength < 0

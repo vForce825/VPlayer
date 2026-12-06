@@ -1709,7 +1709,8 @@ public actor PlaybackController: PlaybackEngine, PlaybackPauseCommandAcknowledgi
             beginOwnedBackendTerminal(context: context, terminalState: .stopped)
         case let .failed(error):
             terminalMetricsProvider = registry.terminalMetricsProjection(backendIdentity: backendIdentity)
-            beginOwnedBackendTerminal(context: context, terminalState: .failed(Self.failure(for: error)))
+            let resolvedError = Self.resolvePipelineFailure(error, url: controllerState.request?.streamURL)
+            beginOwnedBackendTerminal(context: context, terminalState: .failed(Self.failure(for: resolvedError)))
         case let .backendFailed(diagnostic, _, metadataOwner):
             // 同步映射期间显式保留原预费；终态只留映射后的有界字符串，不保存 raw snapshot。
             withExtendedLifetime(metadataOwner) {
@@ -1886,6 +1887,8 @@ public actor PlaybackController: PlaybackEngine, PlaybackPauseCommandAcknowledgi
             ffmpegFailure(kind: kind, stage: stage, status: status)
         case .networkTimeout:
             PlaybackFailure(code: "network.timeout", userMessage: "连接频道超时，请检查网络后重试。")
+        case .localNetworkPermissionDenied(let diagnostic):
+            localNetworkPermissionFailure(diagnostic: diagnostic)
         case .unsupportedVideoCodec:
             PlaybackFailure(code: "video.codec", userMessage: "不支持此频道的视频编码，请尝试其他频道。")
         case .unsupportedAudioCodec:
@@ -1966,6 +1969,44 @@ public actor PlaybackController: PlaybackEngine, PlaybackPauseCommandAcknowledgi
             diagnosticCode: mapped.diagnosticCode,
             retryDisposition: error.retryDisposition
         )
+    }
+
+    private static func localNetworkPermissionFailure(diagnostic: ErrorDiagnosticSnapshot?) -> PlaybackFailure {
+        #if os(macOS)
+        let message = "本地网络访问被系统拒绝，请在“系统设置 > 隐私与安全性 > 本地网络”中允许 VPlayer 访问本地网络后重试。"
+        #else
+        let message = "本地网络访问被系统拒绝，请在“设置”中允许 VPlayer 访问本地网络后重试。"
+        #endif
+        if let diagnostic {
+            return detailedFailure(
+                code: "network.localPermissionDenied",
+                message: message,
+                detail: diagnostic.summary,
+                diagnosticCode: "network.localPermissionDenied"
+            )
+        }
+        return PlaybackFailure(
+            code: "network.localPermissionDenied",
+            userMessage: message,
+            diagnosticCode: "network.localPermissionDenied"
+        )
+    }
+
+    static func resolvePipelineFailure(_ error: PlaybackCoreError, url: URL?) -> PlaybackCoreError {
+        guard let url, NetworkFailureMapper.requiresLocalNetworkPermission(for: url) else {
+            return error
+        }
+        switch error {
+        case .demuxOpen(let status), .ffmpegFailure(.open, _, let status):
+            if status == -Int32(EPERM) || status == -Int32(EACCES) {
+                return .localNetworkPermissionDenied(
+                    ErrorDiagnosticSnapshot(NSError(domain: NSPOSIXErrorDomain, code: Int(-status)))
+                )
+            }
+            return error
+        default:
+            return error
+        }
     }
 
     private static func videoDecoderFailure(for cause: VideoDecoderFailure) -> PlaybackFailure {
@@ -2065,6 +2106,13 @@ public actor PlaybackController: PlaybackEngine, PlaybackPauseCommandAcknowledgi
         }
         if summary.contains("deadline") {
             return "连接直播源或读取流信息超时，请检查当前网络后重试。"
+        }
+        if summary.contains("localNetworkPermissionDenied") {
+            #if os(macOS)
+            return "本地网络访问被系统拒绝，请在“系统设置 > 隐私与安全性 > 本地网络”中允许 VPlayer 访问本地网络后重试。"
+            #else
+            return "本地网络访问被系统拒绝，请在“设置”中允许 VPlayer 访问本地网络后重试。"
+            #endif
         }
         if summary.contains("network") {
             return "无法连接到直播源服务器，请检查网络连接后重试。"

@@ -31,7 +31,7 @@ enum PlaybackPipelineEventStorage {
 
     private enum Tag: UInt16 {
         case empty, stopped, ready, buffering, recovering, mediaWithoutGeneration, mediaWithGeneration
-        case unsupportedProtocol, demuxOpen, demuxRead, ffmpegFailure, networkTimeout
+        case unsupportedProtocol, demuxOpen, demuxRead, ffmpegFailure, networkTimeout, localNetworkPermissionDenied
         case unsupportedVideoCodec, unsupportedAudioCodec, videoFormatDescription
         case hardwareDecoderUnavailable, videoDecoderTransitionTimeout, videoDecode, videoDecoderFailure
         case videoSampleBuffer, videoRendererFailed, audioFormatDescription, audioFallbackDecode
@@ -47,6 +47,7 @@ enum PlaybackPipelineEventStorage {
         validate(MediaPayload.self)
         validate(PlaybackMediaInformation?.self)
         validate(UnexpectedPayload.self)
+        validate(ErrorDiagnosticSnapshot?.self)
         validate(BackendPayload.self)
         validate(PlaybackBackendPrepareFailureScope.self)
         validate(FFmpegPayload.self)
@@ -115,6 +116,8 @@ enum PlaybackPipelineEventStorage {
             case .ffmpegFailure(let failureKind, let stage, let status):
                 put((failureKind, stage, status), kind: .ffmpegFailure, at: slot, tag: tag)
             case .networkTimeout: tag.pointee = Tag.networkTimeout.rawValue
+            case .localNetworkPermissionDenied(let value):
+                put(value, kind: .localNetworkPermissionDenied, at: slot, tag: tag)
             case .unsupportedVideoCodec: tag.pointee = Tag.unsupportedVideoCodec.rawValue
             case .unsupportedAudioCodec: tag.pointee = Tag.unsupportedAudioCodec.rawValue
             case .videoFormatDescription(let value): put(value, kind: .videoFormatDescription, at: slot, tag: tag)
@@ -194,6 +197,8 @@ enum PlaybackPipelineEventStorage {
             let payload = take(UnexpectedPayload.self, at: slot, tag: tag)
             return .failed(.unexpected(stage: payload.0, diagnostic: payload.1))
         case .networkTimeout: tag.pointee = emptyTag; return .failed(.networkTimeout)
+        case .localNetworkPermissionDenied:
+            return .failed(.localNetworkPermissionDenied(take(ErrorDiagnosticSnapshot?.self, at: slot, tag: tag)))
         case .unsupportedVideoCodec: tag.pointee = emptyTag; return .failed(.unsupportedVideoCodec)
         case .unsupportedAudioCodec: tag.pointee = emptyTag; return .failed(.unsupportedAudioCodec)
         case .hardwareDecoderUnavailable: tag.pointee = emptyTag; return .failed(.hardwareDecoderUnavailable)
@@ -226,6 +231,7 @@ enum PlaybackPipelineEventStorage {
         case .presentedRetry, .presentedChooseChannel, .presentedDoNotRetry:
             slot.assumingMemoryBound(to: PresentedPayload.self).deinitialize(count: 1)
         case .unexpected: slot.assumingMemoryBound(to: UnexpectedPayload.self).deinitialize(count: 1)
+        case .localNetworkPermissionDenied: slot.assumingMemoryBound(to: ErrorDiagnosticSnapshot?.self).deinitialize(count: 1)
         }
         tag.pointee = emptyTag
     }

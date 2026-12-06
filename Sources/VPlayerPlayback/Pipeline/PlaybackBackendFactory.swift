@@ -47,6 +47,7 @@ extension PlaybackBackendFactory {
 
 final class SystemPlaybackBackendFactory: PlaybackBackendFactory, @unchecked Sendable {
     private let pipelineFactory: any PlaybackPipelineFactory
+    private let localNetworkPreflight: (any LocalNetworkPreflighting)?
     /// 应用启动时注入唯一的 writer/publisher/store/server 装配 authority。没有 authority
     /// 时 AirPlay 仍创建 HLS backend，但 prepare 必须 fail-closed，绝不退回 SampleBuffer。
     private let hlsGraphFactory: SystemHLSOutputItemBundleBuilder.GraphFactory?
@@ -55,11 +56,13 @@ final class SystemPlaybackBackendFactory: PlaybackBackendFactory, @unchecked Sen
 
     init(
         pipelineFactory: any PlaybackPipelineFactory = SystemPlaybackPipelineFactory(),
+        localNetworkPreflight: (any LocalNetworkPreflighting)? = SystemLocalNetworkPreflight(),
         hlsGraphFactory: SystemHLSOutputItemBundleBuilder.GraphFactory? = nil,
         hlsAcceptanceProbe: HLSWriterAcceptanceProbe? = nil,
         sourceDependencies: @escaping @Sendable (PlaybackSourceContext) -> HLSNativeSourceDependencies = { .init(context: $0) }
     ) {
         self.pipelineFactory = pipelineFactory
+        self.localNetworkPreflight = localNetworkPreflight
         self.hlsGraphFactory = hlsGraphFactory
         self.hlsAcceptanceProbe = hlsAcceptanceProbe
         self.sourceDependencies = sourceDependencies
@@ -88,6 +91,7 @@ final class SystemPlaybackBackendFactory: PlaybackBackendFactory, @unchecked Sen
             return SampleBufferPlaybackBackend(
                 identity: identity,
                 factory: pipelineFactory,
+                localNetworkPreflight: localNetworkPreflight,
                 tuning: tuning,
                 channelID: channelID,
                 url: url,

@@ -336,8 +336,32 @@ public enum NetworkFailureMapper {
         return false
     }
 
-    private static func isLocalHost(_ rawHost: String?) -> Bool {
-        guard var host = rawHost?.lowercased(), !host.isEmpty else { return false }
+    public static func isLocalPermissionDenial(_ error: any Error, for url: URL) -> Bool {
+        isLocalHost(url.host) && containsPermissionDenial(error)
+    }
+
+    /// 判断 URL 是否指向需要触发或检查系统“本地网络”权限的局域网目标（排除本机回环地址）。
+    public static func requiresLocalNetworkPermission(for url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
+            return false
+        }
+        guard let host = normalizedHost(url.host(percentEncoded: false) ?? url.host) else {
+            return false
+        }
+        if host == "localhost" || isLoopbackIPv4(host) || isLoopbackIPv6(host) {
+            return false
+        }
+        if !host.contains(".") && !host.contains(":") {
+            return true
+        }
+        if [".local", ".lan", ".router", ".home", ".home.arpa"].contains(where: host.hasSuffix) {
+            return true
+        }
+        return isPrivateOrLinkLocalIPv4(host) || isLocalNetworkIPv6(host)
+    }
+
+    private static func normalizedHost(_ rawHost: String?) -> String? {
+        guard var host = rawHost?.lowercased(), !host.isEmpty else { return nil }
         if host.hasPrefix("[") && host.hasSuffix("]") {
             host.removeFirst()
             host.removeLast()
@@ -346,6 +370,11 @@ public enum NetworkFailureMapper {
         if let zoneIndex = host.firstIndex(of: "%") {
             host = String(host[..<zoneIndex])
         }
+        return host.isEmpty ? nil : host
+    }
+
+    private static func isLocalHost(_ rawHost: String?) -> Bool {
+        guard let host = normalizedHost(rawHost) else { return false }
 
         if !host.contains(".") && !host.contains(":") {
             return true
@@ -356,27 +385,50 @@ public enum NetworkFailureMapper {
         return isLocalIPv4(host) || isLocalIPv6(host)
     }
 
-    private static func isLocalIPv4(_ host: String) -> Bool {
+    private static func isLoopbackIPv4(_ host: String) -> Bool {
+        var address = in_addr()
+        guard inet_pton(AF_INET, host, &address) == 1 else { return false }
+        return withUnsafeBytes(of: &address) { bytes in
+            bytes[0] == 127
+        }
+    }
+
+    private static func isPrivateOrLinkLocalIPv4(_ host: String) -> Bool {
         var address = in_addr()
         guard inet_pton(AF_INET, host, &address) == 1 else { return false }
         return withUnsafeBytes(of: &address) { bytes in
             let first = bytes[0]
             let second = bytes[1]
             return first == 10
-                || first == 127
-                || first == 169 && second == 254
-                || first == 172 && (16...31).contains(second)
-                || first == 192 && second == 168
+                || (first == 169 && second == 254)
+                || (first == 172 && (16...31).contains(second))
+                || (first == 192 && second == 168)
+        }
+    }
+
+    private static func isLocalIPv4(_ host: String) -> Bool {
+        isLoopbackIPv4(host) || isPrivateOrLinkLocalIPv4(host)
+    }
+
+    private static func isLoopbackIPv6(_ host: String) -> Bool {
+        var address = in6_addr()
+        guard inet_pton(AF_INET6, host, &address) == 1 else { return false }
+        return withUnsafeBytes(of: &address) { bytes in
+            bytes.dropLast().allSatisfy { $0 == 0 } && bytes.last == 1
+        }
+    }
+
+    private static func isLocalNetworkIPv6(_ host: String) -> Bool {
+        var address = in6_addr()
+        guard inet_pton(AF_INET6, host, &address) == 1 else { return false }
+        return withUnsafeBytes(of: &address) { bytes in
+            let linkLocal = bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0x80
+            let uniqueLocal = (bytes[0] & 0xFE) == 0xFC
+            return linkLocal || uniqueLocal
         }
     }
 
     private static func isLocalIPv6(_ host: String) -> Bool {
-        var address = in6_addr()
-        guard inet_pton(AF_INET6, host, &address) == 1 else { return false }
-        return withUnsafeBytes(of: &address) { bytes in
-            let loopback = bytes.dropLast().allSatisfy { $0 == 0 } && bytes.last == 1
-            let linkLocal = bytes[0] == 0xFE && bytes[1] & 0xC0 == 0x80
-            return loopback || linkLocal
-        }
+        isLoopbackIPv6(host) || isLocalNetworkIPv6(host)
     }
 }

@@ -219,6 +219,7 @@
 		1BCD72FF7E064AFB4B4073C7 /* CoreVideo.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = AE2B9C7BBB3EF8539FCE28A9 /* CoreVideo.framework */; };
 		1C0E74475C42B940305CB753 /* EPGNameNormalizer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6DB63A8123D009E49DFE7F62 /* EPGNameNormalizer.swift */; };
 		1C41D284A1844A0C1F3C48B6 /* VPlayerModelContainerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F67A3C242EB70B3882AF6EE2 /* VPlayerModelContainerTests.swift */; };
+		1C6619C2E3502EDE1673ECF3 /* LocalNetworkPreflightTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = CC6750E73B70ECE5CE12B3AB /* LocalNetworkPreflightTests.swift */; };
 		1CA9F5EA0A2A558DF85BC4CA /* HLSManifestGraphTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C9A664E73A343626A9CC834F /* HLSManifestGraphTests.swift */; };
 		1CC733621EED555CFF9F3B37 /* MacSidebarPreferences.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9C8178B1789F992B5E6754BC /* MacSidebarPreferences.swift */; };
 		1CE6867DF2C8D8232315CE71 /* EAC3AudioCodecProfile.swift in Sources */ = {isa = PBXBuildFile; fileRef = C690A4E6A90684137C6203BF /* EAC3AudioCodecProfile.swift */; };
@@ -344,6 +345,7 @@
 		2FC631D70BAC29CB8B965201 /* M3UParserTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 05BAEE81C41AEC56B0932B95 /* M3UParserTests.swift */; };
 		2FDB1793A8F465632BCFA451 /* HLSTimelineCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = 181E77780AC19C477093C57C /* HLSTimelineCoordinator.swift */; };
 		2FDBEFAD38601DC592CC7657 /* HLSOwnedProxyManifestAuthorityTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3AA45F222F7610A3D36B7352 /* HLSOwnedProxyManifestAuthorityTests.swift */; };
+		2FDE2F6925992BD48D0B1FC0 /* LocalNetworkPreflight.swift in Sources */ = {isa = PBXBuildFile; fileRef = 23098C49503AF926C6B4BEE0 /* LocalNetworkPreflight.swift */; };
 		2FF88CC3B30B215419D435C5 /* VPlayerModelContainerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F67A3C242EB70B3882AF6EE2 /* VPlayerModelContainerTests.swift */; };
 		3025C554229BE0222DD0DC4C /* FullScreenPlayerViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 261D10E9007A97B958090900 /* FullScreenPlayerViewModel.swift */; };
 		3033A019D8118EB856F1179D /* HLSAcceptance in Resources */ = {isa = PBXBuildFile; fileRef = 09A044D651B45365966C246E /* HLSAcceptance */; };
@@ -698,6 +700,7 @@
 		5CB94A155704B740F6A276D0 /* SystemAudioEventMonitorTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F4CACD234DFB14496D668FFC /* SystemAudioEventMonitorTests.swift */; };
 		5CC14D6F074BA356069A0888 /* PlaylistTextDecoder.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3875C2090EE6FA7DA9F56E77 /* PlaylistTextDecoder.swift */; };
 		5CE8DDABEAE7B292A2BAB34C /* PlaybackRecoveryCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4819A9AEEAA1DEB1CAC3E054 /* PlaybackRecoveryCoordinator.swift */; };
+		5CF1FE35CDA0AE3BA27920B1 /* LocalNetworkPreflight.swift in Sources */ = {isa = PBXBuildFile; fileRef = 23098C49503AF926C6B4BEE0 /* LocalNetworkPreflight.swift */; };
 		5D7A2F13EE605BC2A4DD6466 /* VPFFmpegSourceInspector.h in Headers */ = {isa = PBXBuildFile; fileRef = D45A08F495C06F82C5F2B3B9 /* VPFFmpegSourceInspector.h */; settings = {ATTRIBUTES = (Public, ); }; };
 		5D7E8DC54A2A37CACC021DCA /* VideoTypes.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6F768171D6A71373658DB9DF /* VideoTypes.swift */; };
 		5DCC9D76F2B9E70C5F69F23E /* SwiftDataRefreshCommitTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C6E8B46756C17BE308F0DA9F /* SwiftDataRefreshCommitTests.swift */; };
@@ -733,6 +736,7 @@
 		613D1A0D381A878CADFE443A /* CompressedAudioOriginTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0577C662AB0ED6FA02124940 /* CompressedAudioOriginTests.swift */; };
 		616D53CAC84D8B56E51C16E1 /* eac3-main-6x1block-5.1.eac3 in Resources */ = {isa = PBXBuildFile; fileRef = D49DBF6C4FB0DC5E43BFC9F7 /* eac3-main-6x1block-5.1.eac3 */; };
 		61BB82FF642A862BA74D08BD /* PlaybackSignposts.swift in Sources */ = {isa = PBXBuildFile; fileRef = 80B4BA5D82A3CDBA418A7709 /* PlaybackSignposts.swift */; };
+		61C433ACE20EADDA24C72BB3 /* LocalNetworkPreflightTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = CC6750E73B70ECE5CE12B3AB /* LocalNetworkPreflightTests.swift */; };
 		61F3B78488F4F0091FF977B8 /* ResetPreRouteDeadline.swift in Sources */ = {isa = PBXBuildFile; fileRef = 35A8D9224510D7E2FE17F55B /* ResetPreRouteDeadline.swift */; };
 		623576478762BE9F79415EDB /* SystemHLSLoopbackPreparation.swift in Sources */ = {isa = PBXBuildFile; fileRef = EB2686B246FEC5C16194D3FE /* SystemHLSLoopbackPreparation.swift */; };
 		6236C3428BC0550D3DE9E9C5 /* VPFFmpegVideoDecoder.h in Headers */ = {isa = PBXBuildFile; fileRef = A678CFF5BEAF9BC41C741D2D /* VPFFmpegVideoDecoder.h */; settings = {ATTRIBUTES = (Public, ); }; };
@@ -941,6 +945,7 @@
 		7EBC19A774BBFF21C793809D /* HLSResourceTransportTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9AE132E468D2B9542BB6A662 /* HLSResourceTransportTests.swift */; };
 		7EBE2FDD79EA6735CC20DCD8 /* PlaybackMetrics.swift in Sources */ = {isa = PBXBuildFile; fileRef = A52E5032DA9A0E428585979A /* PlaybackMetrics.swift */; };
 		7EC5E0C37240E9DF7CDDA2ED /* AudioRenditionBranch.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6483A711D2207B2F7C3483F2 /* AudioRenditionBranch.swift */; };
+		7EDB69CC7FE40DCF35BCBD11 /* LocalNetworkPreflight.swift in Sources */ = {isa = PBXBuildFile; fileRef = 23098C49503AF926C6B4BEE0 /* LocalNetworkPreflight.swift */; };
 		7EFCCA08DE2D56904E103657 /* CompressedVideoAssembler.swift in Sources */ = {isa = PBXBuildFile; fileRef = 733DFD5B19470F62F9359302 /* CompressedVideoAssembler.swift */; };
 		7EFF0E0BA0C33E132AA3DCAB /* PlaybackMediaInformationPresentationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3B1F26520C6017936DB799E9 /* PlaybackMediaInformationPresentationTests.swift */; };
 		7F3420CC52E0E42A2ED30D92 /* AVFoundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 1E9F526E75D1691C1C4F2931 /* AVFoundation.framework */; };
@@ -1648,8 +1653,10 @@
 		E62126E3440BF67B1CD119CE /* SystemAudioEventMonitorTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F4CACD234DFB14496D668FFC /* SystemAudioEventMonitorTests.swift */; };
 		E6808BA01C84B11E20073AC1 /* LibraryRepository.swift in Sources */ = {isa = PBXBuildFile; fileRef = 41903C4F3207EAF15E49C460 /* LibraryRepository.swift */; };
 		E6FA4BBE3CDB10E781E55538 /* ControlTaskRegistry.swift in Sources */ = {isa = PBXBuildFile; fileRef = FBDDCBC0394A88B85F187BF3 /* ControlTaskRegistry.swift */; };
+		E71611E54347BD5B223B6F0E /* LocalNetworkPreflightTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = CC6750E73B70ECE5CE12B3AB /* LocalNetworkPreflightTests.swift */; };
 		E71C84B81B6FD716AB2517CD /* interlaced-h264-mp2.ts in Resources */ = {isa = PBXBuildFile; fileRef = 1A91D91D87BE831A47E471E2 /* interlaced-h264-mp2.ts */; };
 		E752A8B7AACC376AD4DEBC53 /* AudioServiceTestSupport.swift in Sources */ = {isa = PBXBuildFile; fileRef = 51B7CD1B4ACBD5166067BCF1 /* AudioServiceTestSupport.swift */; };
+		E7627E5D330FF41A4344E981 /* LocalNetworkPreflightTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = CC6750E73B70ECE5CE12B3AB /* LocalNetworkPreflightTests.swift */; };
 		E79B03FE35565169D784C0E5 /* SwiftDataLibraryStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 51A0549DC709E69E8CE7BC31 /* SwiftDataLibraryStore.swift */; };
 		E7AC553FC29627CC303F2EDA /* PlaybackCoreError.swift in Sources */ = {isa = PBXBuildFile; fileRef = DB93919F5EFFA65A999C2216 /* PlaybackCoreError.swift */; };
 		E7C4A89C5BD674C03A06EA9C /* PlaybackCoreError.swift in Sources */ = {isa = PBXBuildFile; fileRef = DB93919F5EFFA65A999C2216 /* PlaybackCoreError.swift */; };
@@ -2318,6 +2325,7 @@
 		2196AB291F9C89B24D6F9D66 /* AVPlayerPlayerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AVPlayerPlayerView.swift; sourceTree = "<group>"; };
 		21F204F78607BC92CFBE8536 /* ScanTypeClassifier.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScanTypeClassifier.swift; sourceTree = "<group>"; };
 		229B3FA39D5D782A3BDFC9DA /* ChannelLogoDiskCacheTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChannelLogoDiskCacheTests.swift; sourceTree = "<group>"; };
+		23098C49503AF926C6B4BEE0 /* LocalNetworkPreflight.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalNetworkPreflight.swift; sourceTree = "<group>"; };
 		236D71D3D61B0D1A240B639D /* VPlayerCore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VPlayerCore.swift; sourceTree = "<group>"; };
 		236F58780D6F85721D75E758 /* AudioRendering.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioRendering.swift; sourceTree = "<group>"; };
 		238998CD555F7F1A2BCCCEFC /* VPlayerTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = VPlayerTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -2767,6 +2775,7 @@
 		CA6AA5953BE536BCE9A3B2D3 /* MacSourceViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacSourceViews.swift; sourceTree = "<group>"; };
 		CA96E5D8B8DB1F4B794AB8FE /* VideoPresentationFrame.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VideoPresentationFrame.swift; sourceTree = "<group>"; };
 		CABBE293D56664038FD96745 /* MacPlaybackSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacPlaybackSession.swift; sourceTree = "<group>"; };
+		CC6750E73B70ECE5CE12B3AB /* LocalNetworkPreflightTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalNetworkPreflightTests.swift; sourceTree = "<group>"; };
 		CCD4A4570708418C5EB6D3E2 /* VPlayer.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = VPlayer.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		CCF2337C6720F87498648628 /* SegmentBoundaryCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SegmentBoundaryCoordinator.swift; sourceTree = "<group>"; };
 		CDC52EC143F012576DB9780D /* HLSAES128Preflight.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HLSAES128Preflight.swift; sourceTree = "<group>"; };
@@ -3753,6 +3762,7 @@
 				DF65FF8F4E76A03B92370A11 /* FFmpegVideoDecoderLifecycleTests.swift */,
 				4F84FCF94AE35E5FB9836B8D /* FFmpegVideoDecoderSurfaceAdmissionTests.swift */,
 				5BE96BEDD3A96AD6237B259C /* FFmpegVideoParserNativeTests.swift */,
+				CC6750E73B70ECE5CE12B3AB /* LocalNetworkPreflightTests.swift */,
 				84F5424A7A62E03689F1A0AE /* MediaGenerationTests.swift */,
 				386002BD6CA2FC4B9189B858 /* MediaTimestampTests.swift */,
 				B2B386283D71BB904F4A0317 /* MediaTrackMetadataTests.swift */,
@@ -3806,6 +3816,7 @@
 			isa = PBXGroup;
 			children = (
 				2F3D89FECC95837248C90C6D /* HLSAVPlayerPlaybackBackend.swift */,
+				23098C49503AF926C6B4BEE0 /* LocalNetworkPreflight.swift */,
 				D5319EEE167465E256A0CB08 /* PlaybackBackend.swift */,
 				F7094367AE2FB79E88A2BCE6 /* PlaybackBackendFactory.swift */,
 				57B755D600617AFDD0893EDE /* PlaybackBackendSelection.swift */,
@@ -5230,6 +5241,7 @@
 				CA3D6E4FD4849608A8376CE9 /* ForegroundRefreshDriverTests.swift in Sources */,
 				E4462CC4D3837A8890B9E5D4 /* ForegroundRefreshReducedResourceTests.swift in Sources */,
 				C0FEEB3BF606760EA4A6C665 /* HTTPRangeTests.swift in Sources */,
+				E7627E5D330FF41A4344E981 /* LocalNetworkPreflightTests.swift in Sources */,
 				79B57BA38971047CF3024AE3 /* M3UParserTests.swift in Sources */,
 				7BA841248BF1197248DBA03C /* MacNativePlaybackTests.swift in Sources */,
 				DF8FCB1B114B5E0F6CFFD34A /* MacPictureInPictureWindowTests.swift in Sources */,
@@ -5405,6 +5417,7 @@
 				00237EF376BF1C883FE7CF3B /* HLSWebVTTInspector.swift in Sources */,
 				D1DAC64D82C3612AF8256063 /* HTTPRange.swift in Sources */,
 				BD6772B0C4E039AB7DE8BCA6 /* HomePodAVPlayerSession.swift in Sources */,
+				2FDE2F6925992BD48D0B1FC0 /* LocalNetworkPreflight.swift in Sources */,
 				5EC7E32EB565E713679B47FC /* LoopbackAuthorization.swift in Sources */,
 				8B78F19B66E9470726C485BD /* LoopbackHTTPServer.swift in Sources */,
 				0B3DE5104CF1DAFB5CF0F310 /* LoopbackRequestParser.swift in Sources */,
@@ -5836,6 +5849,7 @@
 				3DE5FD390283E69C213EC517 /* HLSWriterFixtureSamples.swift in Sources */,
 				D6399ACD25D20A019C222EE1 /* HLSWriterSampleBuilderTests.swift in Sources */,
 				8E763F73EE32A4D0C8D56043 /* HTTPRangeTests.swift in Sources */,
+				61C433ACE20EADDA24C72BB3 /* LocalNetworkPreflightTests.swift in Sources */,
 				54116705E65AF0CF71259DA9 /* LoopbackHTTPServerTests.swift in Sources */,
 				4D1AF33DD07DA33B4F6A5261 /* LoopbackHTTPServingAndRangeTests.swift in Sources */,
 				15A3AAF679FEE15D76D5739C /* LoopbackHTTPTestSupport.swift in Sources */,
@@ -6013,6 +6027,7 @@
 				A65EDF9D30AC1FB00AD35CB8 /* FullScreenPlayerViewModel.swift in Sources */,
 				CEE42A163E92116FF5DE2B4B /* HTTPRangeTests.swift in Sources */,
 				81AD9C882F0E050ABD3EB4A2 /* LibraryChangeSignal.swift in Sources */,
+				E71611E54347BD5B223B6F0E /* LocalNetworkPreflightTests.swift in Sources */,
 				2FC631D70BAC29CB8B965201 /* M3UParserTests.swift in Sources */,
 				37708EA31387188A586B3484 /* MacApplicationState.swift in Sources */,
 				542F324E00E8ABD59EB24DC1 /* MacNativePlaybackTests.swift in Sources */,
@@ -6218,6 +6233,7 @@
 				A2747FAC79746D8D463F6BE7 /* IOSPlayerTransportAuthorityTests.swift in Sources */,
 				F0C9EE10810691181860E493 /* IOSProgrammeGuidePresentationTests.swift in Sources */,
 				92EDE8C6C2F2B7C44E590003 /* IOSVideoProcessingLifecycleTests.swift in Sources */,
+				1C6619C2E3502EDE1673ECF3 /* LocalNetworkPreflightTests.swift in Sources */,
 				CBC1D4183954F95D084EC34D /* LoopbackHTTPServerTests.swift in Sources */,
 				8E02B9F60C45FCC3059C1118 /* LoopbackHTTPServingAndRangeTests.swift in Sources */,
 				EBCF741895D723BD38674721 /* LoopbackHTTPTestSupport.swift in Sources */,
@@ -6498,6 +6514,7 @@
 				0E9B203A6F588E06C07B474A /* HLSWebVTTInspector.swift in Sources */,
 				25910EA3BC66C230BF2E9F1E /* HTTPRange.swift in Sources */,
 				369A199BD10DBE4522B9A726 /* HomePodAVPlayerSession.swift in Sources */,
+				5CF1FE35CDA0AE3BA27920B1 /* LocalNetworkPreflight.swift in Sources */,
 				50F3CD7D033A2F676B0E02C9 /* LoopbackAuthorization.swift in Sources */,
 				1B60919AEF546611AFBA012C /* LoopbackHTTPServer.swift in Sources */,
 				5FAE0CB7FD5D30D33CB47B98 /* LoopbackRequestParser.swift in Sources */,
@@ -6758,6 +6775,7 @@
 				3FB97FB5C6D92EE218B3B12A /* HLSWebVTTInspector.swift in Sources */,
 				E8AAC91F4697AE424EC3C53F /* HTTPRange.swift in Sources */,
 				883268A0935CF72EF1B2A89D /* HomePodAVPlayerSession.swift in Sources */,
+				7EDB69CC7FE40DCF35BCBD11 /* LocalNetworkPreflight.swift in Sources */,
 				8B28685C3EB8C41E4DBBBA3F /* LoopbackAuthorization.swift in Sources */,
 				F8FC3F6B81801639FCEF81DB /* LoopbackHTTPServer.swift in Sources */,
 				778DEFB1F304D38DA5B0BD0F /* LoopbackRequestParser.swift in Sources */,
@@ -7188,7 +7206,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 2.1.4;
+				MARKETING_VERSION = 2.1.5;
 				PRODUCT_BUNDLE_IDENTIFIER = com.vforce.vplayer;
 				PRODUCT_NAME = VPlayer;
 				SDKROOT = appletvos;
@@ -7212,7 +7230,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 2.1.4;
+				MARKETING_VERSION = 2.1.5;
 				PRODUCT_BUNDLE_IDENTIFIER = com.vplayer.core;
 				SDKROOT = appletvos;
 				SKIP_INSTALL = YES;
@@ -7281,7 +7299,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 2.1.4;
+				MARKETING_VERSION = 2.1.5;
 				OTHER_LDFLAGS = "$(inherited) -lz";
 				PRODUCT_BUNDLE_IDENTIFIER = com.vplayer.playback;
 				PUBLIC_HEADERS_FOLDER_PATH = "$(CONTENTS_FOLDER_PATH)/Headers";
@@ -7305,7 +7323,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 2.1.4;
+				MARKETING_VERSION = 2.1.5;
 				PRODUCT_BUNDLE_IDENTIFIER = com.vforce.vplayer;
 				PRODUCT_NAME = VPlayer;
 				SDKROOT = appletvos;
@@ -7391,7 +7409,7 @@
 					"@executable_path/../Frameworks",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 27.0;
-				MARKETING_VERSION = 2.1.4;
+				MARKETING_VERSION = 2.1.5;
 				PRODUCT_BUNDLE_IDENTIFIER = com.vplayer.core.macos;
 				PRODUCT_MODULE_NAME = VPlayerCore;
 				PRODUCT_NAME = VPlayerCore;
@@ -7490,7 +7508,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 2.1.4;
+				MARKETING_VERSION = 2.1.5;
 				PRODUCT_BUNDLE_IDENTIFIER = com.vplayer.core;
 				SDKROOT = appletvos;
 				SKIP_INSTALL = YES;
@@ -7523,7 +7541,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 2.1.4;
+				MARKETING_VERSION = 2.1.5;
 				OTHER_LDFLAGS = "$(inherited) -lz";
 				PRODUCT_BUNDLE_IDENTIFIER = com.vplayer.playback.ios;
 				PRODUCT_MODULE_NAME = VPlayerPlayback;
@@ -7560,7 +7578,7 @@
 					"@executable_path/../Frameworks",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 27.0;
-				MARKETING_VERSION = 2.1.4;
+				MARKETING_VERSION = 2.1.5;
 				OTHER_LDFLAGS = "$(inherited) -lz";
 				PRODUCT_BUNDLE_IDENTIFIER = com.vplayer.playback.macos;
 				PRODUCT_MODULE_NAME = VPlayerPlayback;
@@ -7595,7 +7613,7 @@
 					"@executable_path/../Frameworks",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 27.0;
-				MARKETING_VERSION = 2.1.4;
+				MARKETING_VERSION = 2.1.5;
 				OTHER_LDFLAGS = "$(inherited) -lz";
 				PRODUCT_BUNDLE_IDENTIFIER = com.vplayer.playback.macos;
 				PRODUCT_MODULE_NAME = VPlayerPlayback;
@@ -7667,7 +7685,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 2.1.4;
+				MARKETING_VERSION = 2.1.5;
 				OTHER_LDFLAGS = "$(inherited) -lz";
 				PRODUCT_BUNDLE_IDENTIFIER = com.vplayer.playback.ios;
 				PRODUCT_MODULE_NAME = VPlayerPlayback;
@@ -7716,7 +7734,7 @@
 					"@executable_path/../Frameworks",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 27.0;
-				MARKETING_VERSION = 2.1.4;
+				MARKETING_VERSION = 2.1.5;
 				PRODUCT_BUNDLE_IDENTIFIER = com.vplayer.core.macos;
 				PRODUCT_MODULE_NAME = VPlayerCore;
 				PRODUCT_NAME = VPlayerCore;
@@ -7743,7 +7761,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 2.1.4;
+				MARKETING_VERSION = 2.1.5;
 				PRODUCT_BUNDLE_IDENTIFIER = com.vplayer.core.ios;
 				PRODUCT_MODULE_NAME = VPlayerCore;
 				PRODUCT_NAME = VPlayerCore;
@@ -7773,7 +7791,7 @@
 					"@executable_path/../Frameworks",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 27.0;
-				MARKETING_VERSION = 2.1.4;
+				MARKETING_VERSION = 2.1.5;
 				PRODUCT_BUNDLE_IDENTIFIER = com.vforce.vplayer;
 				PRODUCT_MODULE_NAME = VPlayer;
 				PRODUCT_NAME = VPlayer;
@@ -7888,7 +7906,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 2.1.4;
+				MARKETING_VERSION = 2.1.5;
 				PRODUCT_BUNDLE_IDENTIFIER = com.vplayer.core.ios;
 				PRODUCT_MODULE_NAME = VPlayerCore;
 				PRODUCT_NAME = VPlayerCore;
@@ -8012,7 +8030,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 2.1.4;
+				MARKETING_VERSION = 2.1.5;
 				PRODUCT_BUNDLE_IDENTIFIER = com.vforce.vplayer;
 				PRODUCT_MODULE_NAME = VPlayer;
 				PRODUCT_NAME = VPlayer;
@@ -8062,7 +8080,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 2.1.4;
+				MARKETING_VERSION = 2.1.5;
 				OTHER_LDFLAGS = "$(inherited) -lz";
 				PRODUCT_BUNDLE_IDENTIFIER = com.vplayer.playback;
 				PUBLIC_HEADERS_FOLDER_PATH = "$(CONTENTS_FOLDER_PATH)/Headers";
@@ -8093,7 +8111,7 @@
 					"@executable_path/../Frameworks",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 27.0;
-				MARKETING_VERSION = 2.1.4;
+				MARKETING_VERSION = 2.1.5;
 				PRODUCT_BUNDLE_IDENTIFIER = com.vforce.vplayer;
 				PRODUCT_MODULE_NAME = VPlayer;
 				PRODUCT_NAME = VPlayer;
@@ -8115,7 +8133,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 2.1.4;
+				MARKETING_VERSION = 2.1.5;
 				PRODUCT_BUNDLE_IDENTIFIER = com.vforce.vplayer;
 				PRODUCT_MODULE_NAME = VPlayer;
 				PRODUCT_NAME = VPlayer;

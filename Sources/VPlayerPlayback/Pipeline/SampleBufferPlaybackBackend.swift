@@ -8,6 +8,7 @@ final class SampleBufferPlaybackBackend: PlaybackBackend,
     SampleBufferQuiescenceIssuerInstalling, @unchecked Sendable {
     let identity: PlaybackBackendIdentity
     private let factory: any PlaybackPipelineFactory
+    private let localNetworkPreflight: (any LocalNetworkPreflighting)?
     private let tuning: PlaybackTuning
     private let channelID: String
     private let url: URL
@@ -24,6 +25,7 @@ final class SampleBufferPlaybackBackend: PlaybackBackend,
     init(
         identity: PlaybackBackendIdentity,
         factory: any PlaybackPipelineFactory,
+        localNetworkPreflight: (any LocalNetworkPreflighting)? = SystemLocalNetworkPreflight(),
         tuning: PlaybackTuning,
         channelID: String,
         url: URL,
@@ -31,6 +33,7 @@ final class SampleBufferPlaybackBackend: PlaybackBackend,
     ) {
         self.identity = identity
         self.factory = factory
+        self.localNetworkPreflight = localNetworkPreflight
         self.tuning = tuning
         self.channelID = channelID
         self.url = url
@@ -38,9 +41,16 @@ final class SampleBufferPlaybackBackend: PlaybackBackend,
     }
     
     func prepare(invocation: ControlTaskRegistry.BackendPrepareInvocation) async throws {
+        try await preparePipeline()
+    }
+
+    func preparePipeline() async throws {
         #if DEBUG
         PlaybackDiagnosticTracker.shared.set("sb_prepare_start")
         #endif
+        // 把局域网 URL 交给 FFmpeg 前先用 NWConnection 预检并校验系统本地网络权限。
+        try await localNetworkPreflight?.preflight(url: url)
+        try Task.checkCancellation()
         let sink = self.eventSink
         let p = try await factory.makePipeline(tuning: tuning, channelID: channelID) { event in
             sink?(event)
