@@ -101,7 +101,9 @@ public struct PresentationTimestampNormalizer: Sendable {
         while pending.count > maximumReorderDepth {
             let removalIndex = expiredMissingFrameIndex() ?? pending.startIndex
             let first = pending.remove(at: removalIndex)
-            output.append(normalize(first, next: pending.first))
+            if let normalized = normalize(first, next: pending.first) {
+                output.append(normalized)
+            }
         }
         return output
     }
@@ -128,7 +130,9 @@ public struct PresentationTimestampNormalizer: Sendable {
         output.reserveCapacity(pending.count)
         while !pending.isEmpty {
             let first = pending.removeFirst()
-            output.append(normalize(first, next: pending.first))
+            if let normalized = normalize(first, next: pending.first) {
+                output.append(normalized)
+            }
         }
         return output
     }
@@ -165,7 +169,9 @@ public struct PresentationTimestampNormalizer: Sendable {
         output.reserveCapacity(pending.count)
         while !pending.isEmpty {
             let first = pending.removeFirst()
-            output.append(normalize(first, next: pending.first))
+            if let normalized = normalize(first, next: pending.first) {
+                output.append(normalized)
+            }
         }
         return output
     }
@@ -273,14 +279,23 @@ public struct PresentationTimestampNormalizer: Sendable {
     private mutating func normalize(
         _ pendingFrame: PendingFrame,
         next: PendingFrame?
-    ) -> NormalizedDecodedFrame {
+    ) -> NormalizedDecodedFrame? {
         let isSameAccessUnitAsPrevious = lastAccessUnitID != nil && lastAccessUnitID == pendingFrame.frame.accessUnitID
-        let isSameAccessUnitAsNext = next?.frame.accessUnitID == pendingFrame.frame.accessUnitID
-        lastAccessUnitID = pendingFrame.frame.accessUnitID
-
         let trustedPTS = pendingFrame.trustedPTS90k.map {
             CMTime(value: $0, timescale: Self.transportTimescale)
         }
+        // 严格早于已输出可信展示时间的迟到乱序帧不能被改写为未来 PTS 显示，
+        // 否则画面会倒退回旧帧并把时间游标推离真实码流，造成反复前后跳帧。
+        if !isSameAccessUnitAsPrevious,
+           let trustedPTS,
+           let lastTrustedPresentationPTS,
+           CMTimeCompare(trustedPTS, lastTrustedPresentationPTS) < 0 {
+            return nil
+        }
+
+        let isSameAccessUnitAsNext = next?.frame.accessUnitID == pendingFrame.frame.accessUnitID
+        lastAccessUnitID = pendingFrame.frame.accessUnitID
+
         if let trustedPTS {
             if let previous = lastTrustedPresentationPTS {
                 cadenceEstimator.appendTrustedDelta(CMTimeSubtract(trustedPTS, previous))

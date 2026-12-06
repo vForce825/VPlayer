@@ -764,6 +764,7 @@ final class VideoPipelineCoordinatorLifecycleTests: XCTestCase, VideoCoordinator
             kVTSessionMalfunctionErr,
             kVTVideoDecoderNotAvailableNowErr,
             kVTVideoDecoderRemovedErr,
+            kVTInvalidSessionErr,
         ] {
             let harness = makeHarness()
             harness.coordinator.replaceFormat(try PlaybackFakeMedia.videoFormat())
@@ -1215,6 +1216,44 @@ final class VideoPipelineCoordinatorLifecycleTests: XCTestCase, VideoCoordinator
             failureBefore + 1
         )
         XCTAssertEqual(harness.host.generation, generation)
+        XCTAssertTrue(harness.host.failures.isEmpty)
+    }
+
+    func testConfiguredReorderDepthHandlesDeepBPyramidInMonotonicOrder() throws {
+        let harness = makeHarness()
+        harness.coordinator.replaceFormat(
+            try PlaybackFakeMedia.videoFormat(),
+            streamFieldOrder: .progressive,
+            reorderDepth: 4
+        )
+        let generation = harness.host.generation
+        harness.coordinator.handle(accessUnit: try PlaybackFakeMedia.accessUnit(
+            id: 1,
+            generation: generation,
+            randomAccess: true
+        ))
+
+        let decodeOrderPTS: [UInt64] = [0, 28_800, 14_400, 7_200, 3_600, 10_800, 21_600, 18_000, 25_200]
+        for (offset, pts90k) in decodeOrderPTS.enumerated() {
+            let frame = try decodedFrame(
+                id: UInt64(offset + 1),
+                generation: generation,
+                parser: progressiveParser(sourcePTS90k: pts90k)
+            )
+            harness.coordinator.handle(decoder: harness.frameEvent(frame))
+        }
+        let drained = expectation(description: "natural EOF drain completed")
+        harness.coordinator.drainForNaturalEOF { outcome in
+            XCTAssertEqual(outcome, .completed)
+            drained.fulfill()
+        }
+        wait(for: [drained], timeout: 2)
+
+        let deliveredPTS = harness.host.deliveredFrames.map { $0.presentationTimeStamp.value }
+        XCTAssertEqual(
+            deliveredPTS,
+            [0, 3_600, 7_200, 10_800, 14_400, 18_000, 21_600, 25_200, 28_800]
+        )
         XCTAssertTrue(harness.host.failures.isEmpty)
     }
 }

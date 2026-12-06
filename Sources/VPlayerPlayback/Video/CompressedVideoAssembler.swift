@@ -242,7 +242,8 @@ final class CompressedVideoAssembler {
                 accessUnitID: id
             )
         )
-        var presentationTimeStamp = frame.pts.map(descriptor.timeBase.cmTime) ?? .invalid
+        let rawPresentationTimeStamp = frame.pts.map(descriptor.timeBase.cmTime) ?? .invalid
+        var presentationTimeStamp = rawPresentationTimeStamp
         let rawDTS = frame.dts.map(descriptor.timeBase.cmTime) ?? .invalid
         let sampleDuration = resolvedDuration(frame.duration)
         var decodeTimeStamp: CMTime = .invalid
@@ -277,7 +278,14 @@ final class CompressedVideoAssembler {
         if presentationTimeStamp.isValid, presentationTimeStamp.isNumeric,
            decodeTimeStamp.isValid, decodeTimeStamp.isNumeric,
            CMTimeCompare(presentationTimeStamp, decodeTimeStamp) < 0 {
-            presentationTimeStamp = decodeTimeStamp
+            if hlsCopyOwnership != nil {
+                presentationTimeStamp = decodeTimeStamp
+            } else {
+                // 直播播放路径中单次 DTS 抖动不得把 B 帧真实 PTS 覆盖为解码序 DTS，
+                // 否则会导致帧展示顺序前后倒跳。
+                decodeTimeStamp = presentationTimeStamp
+                lastEmittedDTS = decodeTimeStamp
+            }
         }
         let isRandomAccess = recoveringRandomAccess || frame.keyFrame == true
         let sampleBuffer: CMSampleBuffer
@@ -301,7 +309,10 @@ final class CompressedVideoAssembler {
                 isRandomAccess: isRandomAccess
             )
         }
-        let metadata = try makeMetadata(frame, presentationTimeStamp: presentationTimeStamp)
+        let metadataPresentationTimeStamp = (rawPresentationTimeStamp.isValid && rawPresentationTimeStamp.isNumeric)
+            ? rawPresentationTimeStamp
+            : presentationTimeStamp
+        let metadata = try makeMetadata(frame, presentationTimeStamp: metadataPresentationTimeStamp)
         eventSink(.accessUnit(try CompressedVideoAccessUnit(
             id: id,
             sampleBuffer: sampleBuffer,

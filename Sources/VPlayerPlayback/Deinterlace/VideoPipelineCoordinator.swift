@@ -380,9 +380,13 @@ final class VideoPipelineCoordinator: @unchecked Sendable {
 
     func replaceFormat(
         _ format: CMVideoFormatDescription,
-        streamFieldOrder: CodedFieldOrder = .unknown
+        streamFieldOrder: CodedFieldOrder = .unknown,
+        reorderDepth: Int? = nil
     ) {
         guard !stopped else { return }
+        if let reorderDepth {
+            normalizer.configureMaximumReorderDepth(reorderDepth)
+        }
         performTrueFormatChange(
             format: format,
             streamFieldOrder: streamFieldOrder,
@@ -430,9 +434,13 @@ final class VideoPipelineCoordinator: @unchecked Sendable {
 
     func installFormatForCurrentGeneration(
         _ format: CMVideoFormatDescription,
-        streamFieldOrder: CodedFieldOrder = .unknown
+        streamFieldOrder: CodedFieldOrder = .unknown,
+        reorderDepth: Int? = nil
     ) {
         guard !stopped else { return }
+        if let reorderDepth {
+            normalizer.configureMaximumReorderDepth(reorderDepth)
+        }
         // 初始 HLS owner 不经历 format retirement，但 processor 仍必须绑定到
         // 当前 generation；否则 Passthrough/YADIF 会把所有第一代 frame 当 stale。
         passthrough.reset(to: generation)
@@ -1112,6 +1120,7 @@ final class VideoPipelineCoordinator: @unchecked Sendable {
                 || status == kVTSessionMalfunctionErr
                 || status == kVTVideoDecoderNotAvailableNowErr
                 || status == kVTVideoDecoderRemovedErr
+                || status == kVTInvalidSessionErr
         default:
             false
         }

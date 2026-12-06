@@ -17,6 +17,7 @@ final class GPUVideoProcessingGate: @unchecked Sendable {
     private var pictureInPicture = false
     private var fence = GPUVideoHandoffFence()
     private var acceptsGPU: Bool { foreground && !pictureInPicture }
+    var allowsGPU: Bool { lock.withLock { acceptsGPU } }
 
     func setForeground(_ value: Bool) { update(foreground: value, pictureInPicture: nil) }
     func setPictureInPicture(_ value: Bool) { update(foreground: nil, pictureInPicture: value) }

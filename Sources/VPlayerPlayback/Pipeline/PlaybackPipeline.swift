@@ -2340,7 +2340,8 @@ final class PlaybackPipeline: PlaybackPipelineProtocol, SampleBufferPlaybackRate
             armVideoFormatCommitIsolated(mode: mode, generation: generation)
             videoCoordinator.installFormatForCurrentGeneration(
                 videoFormat,
-                streamFieldOrder: tracks?.video?.fieldOrder ?? .unknown
+                streamFieldOrder: tracks?.video?.fieldOrder ?? .unknown,
+                reorderDepth: videoReorderDepthIsolated()
             )
             if let activeDecoderInvalidationTicket,
                activeDecoderInvalidationTicket.generation == generation {
@@ -2380,6 +2381,11 @@ final class PlaybackPipeline: PlaybackPipelineProtocol, SampleBufferPlaybackRate
         try replayPendingTrackMediaIsolated()
     }
 
+    private func videoReorderDepthIsolated() -> Int? {
+        guard let videoDelay = tracks?.video?.videoDelay, videoDelay > 0 else { return nil }
+        return Int(videoDelay) + 2
+    }
+
     private func forceAdvanceGenerationIsolated() throws {
         assertIsolated()
         if tracks?.video != nil {
@@ -2408,7 +2414,8 @@ final class PlaybackPipeline: PlaybackPipelineProtocol, SampleBufferPlaybackRate
             armVideoFormatCommitIsolated(mode: mode, generation: nil)
             videoCoordinator.replaceFormat(
                 videoFormat,
-                streamFieldOrder: tracks?.video?.fieldOrder ?? .unknown
+                streamFieldOrder: tracks?.video?.fieldOrder ?? .unknown,
+                reorderDepth: videoReorderDepthIsolated()
             )
             if var pending = pendingVideoFormatCommit,
                pending.generation == nil {

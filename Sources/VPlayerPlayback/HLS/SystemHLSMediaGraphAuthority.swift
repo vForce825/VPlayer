@@ -1564,7 +1564,11 @@ final class SystemHLSMediaGraphAuthority: SystemHLSDeliveryGraphAuthority, @unch
             guard let format = CMSampleBufferGetFormatDescription(timed.source.sampleBuffer) else {
                 throw HLSVideoRemuxSubmissionFailure.formatMismatch
             }
-            branch.replaceFormat(format, streamFieldOrder: track.fieldOrder)
+            branch.replaceFormat(
+                format,
+                streamFieldOrder: track.fieldOrder,
+                reorderDepth: track.videoDelay > 0 ? Int(track.videoDelay) + 2 : nil
+            )
             branch.observeAudioTimelineOrigin(timed.timing.presentationTimeStamp.cmTime)
 
             let pending = pendingInterlacedVideo

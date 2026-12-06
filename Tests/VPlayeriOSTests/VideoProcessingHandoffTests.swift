@@ -123,9 +123,9 @@ private final class HandoffGPURecorder: YADIFCommandSubmitting, @unchecked Senda
         submitted(job.current.frame.accessUnitID)
     }
 
-    func complete(_ id: UInt64, callbackCount: Int = 1) throws {
+    func complete(_ id: UInt64, callbackCount: Int = 1, result: YADIFCommandResult = .completed) throws {
         let callback = try XCTUnwrap(lock.withLock { callbacks.removeValue(forKey: id) })
-        for _ in 0..<callbackCount { callback(.init(result: .completed)) }
+        for _ in 0..<callbackCount { callback(.init(result: result)) }
     }
 }
 
@@ -368,5 +368,48 @@ final class AdaptiveYADIFHandoffTests: XCTestCase {
             if case .modeSelected(id: 3, mode: _) = event { return true }
             return false
         }, "Queued work cancelled before admission never selects an execution mode")
+    }
+
+    func testInFlightGPUFailureAfterBackgroundClosesGateFallsBackToCPUWithoutFailing() throws {
+        let firstGPU = expectation(description: "first GPU submission")
+        let cpuWaiting = expectation(description: "CPU job waiting on prior GPU fence")
+        let completed = expectation(description: "both jobs complete successfully")
+        completed.expectedFulfillmentCount = 2
+        completed.assertForOverFulfill = true
+        let events = HandoffEvents()
+        let gpu = HandoffGPURecorder { id in
+            events.append("gpu:\(id)")
+            if id == 1 { firstGPU.fulfill() }
+            else { XCTFail("Background successor must run on CPU") }
+        }
+        let gate = GPUVideoProcessingGate()
+        gate.setForeground(true)
+        let submitter = AdaptiveYADIFCommandSubmitter(gpu: gpu, gate: gate) { event in
+            if case .fenceWaitBegan(id: 2) = event { cpuWaiting.fulfill() }
+        }
+        let inFlight = try HandoffYADIFWork(id: 1)
+        let backgroundSuccessor = try HandoffYADIFWork(id: 2)
+        try submitter.submit(job: inFlight.job, outputs: inFlight.outputs) { result in
+            XCTAssertEqual(result.result, .completed)
+            events.append("complete:1")
+            completed.fulfill()
+        }
+        wait(for: [firstGPU], timeout: 2)
+
+        // App moves to background while GPU command buffer is still in flight.
+        gate.setForeground(false)
+        try submitter.submit(job: backgroundSuccessor.job, outputs: backgroundSuccessor.outputs) { result in
+            XCTAssertEqual(result.result, .completed)
+            events.append("complete:2")
+            completed.fulfill()
+        }
+        wait(for: [cpuWaiting], timeout: 2)
+
+        // Simulate iOS failing the in-flight Metal buffer after entering background.
+        try gpu.complete(1, result: .failed)
+        wait(for: [completed], timeout: 3)
+        XCTAssertEqual(events.snapshot, ["gpu:1", "complete:1", "complete:2"])
+        try inFlight.assertOutput(73)
+        try backgroundSuccessor.assertOutput(73)
     }
 }

@@ -516,6 +516,36 @@ final class PresentationTimestampNormalizerTests: XCTestCase {
         XCTAssertEqual(output.last?.provenance, .trustedPresentationCadence)
         XCTAssertEqual(output.last?.frameDuration, CMTime(value: 3_600, timescale: 90_000))
     }
+
+    func testDropsStrictlyEarlierOutOfOrderTrustedPTSInsteadOfSynthesizingFuturePTS() throws {
+        var sut = PresentationTimestampNormalizer(generation: generation(1))
+        sut.configureMaximumReorderDepth(2)
+        // Decode order of a 4-frame deep B-pyramid or network-jittered sequence
+        // where PTS 7_200 is emitted before late PTS 3_600 arrives.
+        let frames = try [
+            decodedFrame(id: 1, pts90k: 0),
+            decodedFrame(id: 2, pts90k: 28_800),
+            decodedFrame(id: 3, pts90k: 14_400),
+            decodedFrame(id: 4, pts90k: 7_200),
+            decodedFrame(id: 5, pts90k: 3_600),
+            decodedFrame(id: 6, pts90k: 10_800),
+            decodedFrame(id: 7, pts90k: 21_600),
+            decodedFrame(id: 8, pts90k: 18_000),
+            decodedFrame(id: 9, pts90k: 25_200),
+        ]
+
+        let output = frames.flatMap { sut.push($0, discontinuity: false) } + sut.drain()
+        let sourcePTS = output.compactMap { $0.frame.parserMetadata.sourcePTS90k }
+
+        // Emitted frames must never jump backward in source presentation time
+        // and must never push lastOutputPTS ahead by stamping stale frames into the future.
+        XCTAssertTrue(zip(sourcePTS, sourcePTS.dropFirst()).allSatisfy { $0 < $1 },
+            "Displayed source PTS must be strictly monotonic without backward jumps: \(sourcePTS)")
+        XCTAssertFalse(sourcePTS.contains(3_600),
+            "Late frame 3_600 arriving after 7_200 was emitted must be dropped rather than shown in the future")
+        XCTAssertEqual(output.map(ptsValue), sourcePTS.map(Int64.init))
+        XCTAssertTrue(output.allSatisfy { !$0.timingWasSynthesized })
+    }
 }
 
 private extension PresentationTimestampNormalizerTests {

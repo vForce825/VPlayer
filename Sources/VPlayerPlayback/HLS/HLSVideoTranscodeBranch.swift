@@ -1186,16 +1186,22 @@ final class HLSVideoBranch: @unchecked Sendable {
     }
 
     func replaceFormat(_ format: CMVideoFormatDescription,
-                       streamFieldOrder: CodedFieldOrder = .unknown) {
+                       streamFieldOrder: CodedFieldOrder = .unknown,
+                       reorderDepth: Int? = nil) {
         executor.submit { [weak self] in
             guard let self, !self.lock.withLock({ self.stopped }) else { return }
             if self.hasInstalledFormat {
-                self.coordinator.replaceFormat(format, streamFieldOrder: streamFieldOrder)
+                self.coordinator.replaceFormat(
+                    format,
+                    streamFieldOrder: streamFieldOrder,
+                    reorderDepth: reorderDepth
+                )
             } else {
                 self.hasInstalledFormat = true
                 self.coordinator.installFormatForCurrentGeneration(
                     format,
-                    streamFieldOrder: streamFieldOrder
+                    streamFieldOrder: streamFieldOrder,
+                    reorderDepth: reorderDepth
                 )
             }
         }

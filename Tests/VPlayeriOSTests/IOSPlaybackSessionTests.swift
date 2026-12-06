@@ -240,4 +240,32 @@ final class IOSPlaybackSessionTests: XCTestCase {
         container.detachIfOwned()
         XCTAssertFalse(session.isHostActivelyPresented)
     }
+
+    func testBackgroundAutoPiPKeepsFullScreenPresentedWhileForegroundMinimizes() {
+        let request = PlaybackRequest(sourceProfileID: UUID(), channelID: "pip-background",
+            streamURL: URL(string: "https://example.invalid/live")!, title: "Background PiP")
+
+        let backgroundSession = IOSPlaybackSession(
+            presentation: PlayerChannelPresentation(request: request, logoURL: nil, programmes: []),
+            dependencies: .uiTesting(playbackFixture: nil),
+            isApplicationActive: { false }
+        )
+        defer { backgroundSession.close() }
+
+        XCTAssertTrue(backgroundSession.isFullScreenPresented)
+        backgroundSession.pictureInPicture.onStarted?()
+        XCTAssertTrue(backgroundSession.isFullScreenPresented,
+            "退出到主屏幕触发的后台自动画中画不得收起全屏宿主，避免拆离 AVSampleBufferDisplayLayer")
+
+        let foregroundSession = IOSPlaybackSession(
+            presentation: PlayerChannelPresentation(request: request, logoURL: nil, programmes: []),
+            dependencies: .uiTesting(playbackFixture: nil),
+            isApplicationActive: { true }
+        )
+        defer { foregroundSession.close() }
+
+        foregroundSession.pictureInPicture.onStarted?()
+        XCTAssertFalse(foregroundSession.isFullScreenPresented,
+            "前台主动进入画中画应继续收起全屏以方便应用内浏览频道")
+    }
 }

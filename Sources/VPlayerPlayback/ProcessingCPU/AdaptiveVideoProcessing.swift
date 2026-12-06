@@ -357,7 +357,41 @@ final class AdaptiveYADIFCommandSubmitter: YADIFCommandSubmitting, @unchecked Se
             do {
                 var gpuCompletion: GPUSubmissionReturn<YADIFCommandCompletion>?
                 let fence = try gate.withGPUAdmission { ticket in
-                    let handoff = GPUSubmissionReturn<YADIFCommandCompletion> { result in
+                    let handoff = GPUSubmissionReturn<YADIFCommandCompletion> { [self, work] result in
+                        // 已调度的 GPU 任务在切后台/进画中画瞬间可能因系统禁止后台 GPU 而失败；
+                        // 此时门禁已关闭，直接在释放 fence 前降级到 CPU 完成本帧，避免结构性失败中断画中画。
+                        if result.result == .failed, !gate.allowsGPU, limiter.isCurrent(revision),
+                           let pending = work.value {
+#if DEBUG || VPLAYER_PERFORMANCE_DIAGNOSTICS
+                            let startedAt = ProcessInfo.processInfo.systemUptime
+                            var phases: CPUYADIFProcessingTimings?
+#endif
+                            let fallbackResult: YADIFCommandResult
+                            do {
+#if DEBUG || VPLAYER_PERFORMANCE_DIAGNOSTICS
+                                try CPUVideoProcessing.yadif(job: pending.job, outputs: pending.outputs) {
+                                    phases = $0
+                                }
+#else
+                                try CPUVideoProcessing.yadif(job: pending.job, outputs: pending.outputs)
+#endif
+                                fallbackResult = .completed
+                            } catch { fallbackResult = .failed }
+                            var fallbackCompletion = AdaptiveYADIFCompletion(
+                                completion: .init(result: fallbackResult),
+                                mode: .cpu
+                            )
+#if DEBUG || VPLAYER_PERFORMANCE_DIAGNOSTICS
+                            fallbackCompletion.cpuProcessingMilliseconds = (ProcessInfo.processInfo.systemUptime - startedAt) * 1_000
+                            fallbackCompletion.queueMilliseconds = queueMilliseconds
+                            fallbackCompletion.phases = phases
+#endif
+                            work.clear()
+                            finish.call(fallbackCompletion)
+                            ticket.finish()
+                            return
+                        }
+                        work.clear()
                         finish.call(.init(completion: result, mode: .gpu))
                         ticket.finish()
                     }
@@ -371,7 +405,6 @@ final class AdaptiveYADIFCommandSubmitter: YADIFCommandSubmitting, @unchecked Se
                     diagnostics.select(.gpu, at: ProcessInfo.processInfo.systemUptime)
 #endif
                     observer?(.modeSelected(id: id, mode: .gpu))
-                    work.clear()
                     gpuCompletion.submissionReturned()
                     return
                 }

@@ -541,6 +541,32 @@ final class IOSPictureInPictureCoordinatorTests: XCTestCase {
         XCTAssertEqual(handles.last?.startCount, 0)
     }
 
+    func testWillStartPictureInPictureClosesGPUAdmissionBeforeDidStart() throws {
+        let target = PiPTestTarget()
+        let gate = GPUVideoProcessingGate()
+        gate.setForeground(true)
+        var handle: FakePiPControllerHandle?
+        let coordinator = IOSPictureInPictureCoordinator(
+            target: target,
+            supportsPictureInPicture: { true },
+            setPictureInPicture: { gate.setPictureInPicture($0) },
+            makeController: { source, _ in
+                let created = FakePiPControllerHandle(source: source)
+                handle = created
+                return created
+            }
+        )
+        defer { coordinator.close() }
+
+        coordinator.install(sampleBufferDisplayLayer: AVSampleBufferDisplayLayer(), identity: makeIdentity(1))
+        let installed = try XCTUnwrap(handle)
+        XCTAssertNil(try gate.withGPUAdmission { $0.finish() })
+
+        // Automatic Home-Screen PiP enters via willStart without calling coordinator.start().
+        coordinator.receiveWillStart(installed.callbackObject)
+        XCTAssertNotNil(try gate.withGPUAdmission { _ in XCTFail("willStart must close GPU before transition") })
+    }
+
     private func makeIdentity(_ nonce: UInt64) -> PresentationIdentity {
         let session = PlaybackSessionIdentity(sessionID: 1, requestID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         let backend = PlaybackBackendIdentity(sessionIdentity: session, backendGeneration: 1)

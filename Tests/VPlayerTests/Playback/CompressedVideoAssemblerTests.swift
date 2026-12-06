@@ -648,6 +648,81 @@ final class CompressedVideoAssemblerTests: XCTestCase, VideoAssemblerTestSupport
         XCTAssertTrue(try notSyncAttachment(accessUnits[1].sampleBuffer))
     }
 
+    func testDTSGlitchDoesNotOverwriteBFramePresentationTimestampsIntoDecodeOrder() throws {
+        let generation = MediaGeneration(rawValue: 1)
+        let duration = CMTime(value: 3_600, timescale: 90_000)
+        let tracks = DemuxTrackSet(selectedProgramID: 1, video: VideoTrackDescriptor(
+            streamIndex: 0, codec: .h264,
+            timeBase: try XCTUnwrap(MediaRational(num: 1, den: 90_000)),
+            width: 64, height: 36, videoDelay: 2, extradata: Data(),
+            frameRate: MediaRational(num: 25, den: 1)), audio: nil)
+        // Decode order: I0, glitched P4 (DTS jumped forward during network hiccup), B2, B1, B3, P8.
+        let scripted: [(pts: Int64, dts: Int64, key: Bool)] = [
+            (90_000, 82_800, true),
+            (104_400, 120_000, false),
+            (97_200, 90_000, false),
+            (93_600, 93_600, false),
+            (100_800, 97_200, false),
+            (118_800, 100_800, false),
+        ]
+        var units: [CompressedVideoAccessUnit] = []
+        let assembler = try CompressedVideoAssembler(
+            trackSet: tracks,
+            generationProvider: { generation },
+            eventSink: { if case let .accessUnit(unit) = $0 { units.append(unit) } },
+            parserFactory: ScriptedFFmpegParserFactory { handle, index, _, _, _, _ in
+                let item = scripted[index]
+                try handle.emit(AssemblerTestFixtures.parsedVideoFrame(
+                    bytes: AssemblerTestFixtures.h264AccessUnit(),
+                    pts: item.pts,
+                    dts: item.dts,
+                    duration: duration,
+                    keyFrame: item.key,
+                    fieldOrder: 1,
+                    topFieldFirst: nil,
+                    interlaced: false
+                ))
+            },
+            formatState: AssemblyFormatState(trackSet: tracks)
+        )
+        for item in scripted {
+            try assembler.push(AssemblerTestFixtures.videoPacket(
+                pts: CMTime(value: item.pts, timescale: 90_000),
+                dts: CMTime(value: item.dts, timescale: 90_000),
+                duration: duration
+            ))
+        }
+        try assembler.drain()
+
+        XCTAssertEqual(units.map(\.parserMetadata.sourcePTS90k), scripted.map { UInt64($0.pts) },
+            "Live playback must never overwrite B-frame sourcePTS90k with synthetically bumped DTS")
+        XCTAssertEqual(
+            units.map { CMSampleBufferGetPresentationTimeStamp($0.sampleBuffer) },
+            scripted.map { CMTime(value: $0.pts, timescale: 90_000) },
+            "Live playback must preserve true presentation timestamps on sample buffers"
+        )
+        // Reordering through PresentationTimestampNormalizer with videoDelay-derived depth must produce monotonic order.
+        let pixelBuffer = try VideoTestFactories.nv12()
+        var normalizer = PresentationTimestampNormalizer(generation: generation)
+        normalizer.configureMaximumReorderDepth(4)
+        let decoded = units.map { unit in
+            DecodedVideoFrame(
+                accessUnitID: unit.id,
+                pixelBuffer: pixelBuffer,
+                presentationTimeStamp: CMSampleBufferGetPresentationTimeStamp(unit.sampleBuffer),
+                duration: duration,
+                generation: generation,
+                parserMetadata: unit.parserMetadata,
+                formatMetadata: VideoTestFactories.metadata()
+            )
+        }
+        let normalized = decoded.flatMap { normalizer.push($0, discontinuity: false) } + normalizer.drain()
+        XCTAssertEqual(
+            normalized.map { $0.presentationTimeStamp.value },
+            [90_000, 93_600, 97_200, 100_800, 104_400, 118_800]
+        )
+    }
+
     func testChangedSPSCommitsFormatBeforeGenerationProviderAndSuppressesIdenticalSets() throws {
         var changedSPS = AssemblerTestFixtures.h264SPS
         changedSPS[3] = 0x20

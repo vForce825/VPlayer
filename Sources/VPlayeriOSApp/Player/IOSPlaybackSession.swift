@@ -27,14 +27,17 @@ final class IOSPlaybackSession {
     @ObservationIgnored var onPrepareForFullScreenRestore: (@MainActor () -> Void)?
     @ObservationIgnored private let restorePollInterval: Duration
     @ObservationIgnored private let restoreMaxAttempts: Int
+    @ObservationIgnored private let isApplicationActive: @MainActor () -> Bool
     private(set) var isClosing = false
     var id: UUID { presentation.request.id }
 
     init(presentation: PlayerChannelPresentation, dependencies: AppDependencies,
-         restorePollInterval: Duration = .milliseconds(20), restoreMaxAttempts: Int = 100) {
+         restorePollInterval: Duration = .milliseconds(20), restoreMaxAttempts: Int = 100,
+         isApplicationActive: @escaping @MainActor () -> Bool = { UIApplication.shared.applicationState == .active }) {
         self.presentation = presentation
         self.restorePollInterval = restorePollInterval
         self.restoreMaxAttempts = restoreMaxAttempts
+        self.isApplicationActive = isApplicationActive
         settings = dependencies.playbackSettings
         let mount = PlaybackPresentationHostMount()
         self.mount = mount
@@ -49,7 +52,12 @@ final class IOSPlaybackSession {
         pictureInPicture = IOSPictureInPictureCoordinator(target: model)
         host = IOSPlaybackHostController(pictureInPicture: pictureInPicture)
         mount.connect(to: host)
-        pictureInPicture.onStarted = { [weak self] in self?.isFullScreenPresented = false }
+        // 仅在前台主动进入画中画时收起全屏以方便浏览频道；退出到主屏幕触发的后台自动画中画
+        // 必须保留全屏宿主挂载，避免后台拆离 AVSampleBufferDisplayLayer 导致画中画短暂播放后退出。
+        pictureInPicture.onStarted = { [weak self] in
+            guard let self, self.isApplicationActive() else { return }
+            self.isFullScreenPresented = false
+        }
         pictureInPicture.onStopped = { [weak self] in self?.close() }
         pictureInPicture.onRestore = { [weak self] completion in
             guard let self, !self.isClosing else { completion(false); return }

@@ -849,7 +849,7 @@ final class VideoToolboxDecoderSessionTests: XCTestCase, VideoToolboxDecoderTest
             (kVTSessionMalfunctionErr, .recoverable, .malfunction(kVTSessionMalfunctionErr)),
             (kVTVideoDecoderNotAvailableNowErr, .recoverable, .malfunction(kVTVideoDecoderNotAvailableNowErr)),
             (kVTVideoDecoderRemovedErr, .recoverable, .malfunction(kVTVideoDecoderRemovedErr)),
-            (kVTInvalidSessionErr, .fatal, .malfunction(kVTInvalidSessionErr)),
+            (kVTInvalidSessionErr, .recoverable, .malfunction(kVTInvalidSessionErr)),
             (kVTVideoDecoderUnknownErr, .fatal, .malfunction(kVTVideoDecoderUnknownErr)),
             (-66_666, .fatal, .malfunction(-66_666)),
         ]

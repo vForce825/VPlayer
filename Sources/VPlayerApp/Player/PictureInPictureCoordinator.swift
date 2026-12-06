@@ -363,6 +363,10 @@ final class PictureInPictureCoordinator: NSObject,
         updateSnapshot()
         setPictureInPicture(false)
     }
+    private func willStart(_ identity: ObjectIdentifier) {
+        guard !closed, currentID == identity else { return }
+        setPictureInPicture(true)
+    }
     private func didStart(_ identity: ObjectIdentifier) {
         guard !closed else { return }
         if retiringID == identity {
@@ -435,6 +439,17 @@ final class PictureInPictureCoordinator: NSObject,
         }
     }
 
+    nonisolated func pictureInPictureControllerWillStartPictureInPicture(_ controller: AVPictureInPictureController) {
+        receiveWillStart(controller)
+    }
+    nonisolated func receiveWillStart(_ controller: AnyObject) {
+        let reference = PiPCallbackReference(controller)
+        if Thread.isMainThread {
+            MainActor.assumeIsolated { [weak self] in self?.willStart(reference.identity) }
+        } else {
+            DispatchQueue.main.async { [weak self] in self?.willStart(reference.identity) }
+        }
+    }
     nonisolated func pictureInPictureControllerDidStartPictureInPicture(_ controller: AVPictureInPictureController) {
         receiveDidStart(controller)
     }

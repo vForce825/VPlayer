@@ -1112,7 +1112,8 @@ public final class VideoToolboxDecoder: VideoDecoding, @unchecked Sendable {
         case kVTVideoDecoderMalfunctionErr,
              kVTSessionMalfunctionErr,
              kVTVideoDecoderNotAvailableNowErr,
-             kVTVideoDecoderRemovedErr:
+             kVTVideoDecoderRemovedErr,
+             kVTInvalidSessionErr:
             return ClassifiedFailure(failure: .malfunction(status), isRecoverable: true)
         default:
             return ClassifiedFailure(failure: .malfunction(status), isRecoverable: false)
