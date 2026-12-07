@@ -331,8 +331,7 @@ struct MacChannelInformationOverlay: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(presentation.request.title).font(.headline).lineLimit(2)
                     if mediaInformation?.isAudioOnly != true {
-                        Text(PlaybackMediaInformationPresentation(information: mediaInformation).visualText)
-                            .font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                        technicalInformation
                     }
                 }
                 Spacer(minLength: 0)
@@ -348,6 +347,56 @@ struct MacChannelInformationOverlay: View {
             .overlay { RoundedRectangle(cornerRadius: 16).stroke(.white.opacity(0.1)) }
             .shadow(color: .black.opacity(0.25), radius: 16, y: 6)
     }
+    private var technicalInformation: some View {
+        let media = PlaybackMediaInformationPresentation(information: mediaInformation)
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 6) {
+                technicalInformationItems(media, showsSeparator: true)
+            }
+            .fixedSize(horizontal: true, vertical: false)
+            VStack(alignment: .leading, spacing: 4) {
+                technicalInformationItems(media, showsSeparator: false)
+            }
+        }
+        .font(.caption)
+        .monospacedDigit()
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(media.accessibilityText)
+        .accessibilityIdentifier("player.information.technical")
+    }
+
+    @ViewBuilder
+    private func technicalInformationItems(
+        _ media: PlaybackMediaInformationPresentation,
+        showsSeparator: Bool
+    ) -> some View {
+        if let resolution = media.visualResolutionText {
+            Text(resolution)
+                .foregroundStyle(.secondary)
+        }
+        if showsSeparator, media.visualResolutionText != nil, media.visualFrameRateText != nil {
+            Text("·")
+                .foregroundStyle(.secondary)
+        }
+        if let frameRate = media.visualFrameRateText {
+            if media.showsEnhancedFrameRateHighlight {
+                Text(frameRate)
+                    .fontWeight(.semibold)
+                    .foregroundStyle(.green)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(.green.opacity(0.2), in: Capsule())
+            } else {
+                Text(frameRate)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        if media.visualResolutionText == nil, media.visualFrameRateText == nil {
+            Text(media.visualText)
+                .foregroundStyle(.secondary)
+        }
+    }
+
     private func programmeRow(_ label: String, programme: Programme) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack {

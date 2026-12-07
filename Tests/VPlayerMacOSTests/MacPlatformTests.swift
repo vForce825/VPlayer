@@ -460,6 +460,47 @@ final class MacPlatformTests: XCTestCase {
         await state.shutdown()
     }
 
+    func testMacChannelInformationOverlayHighlightsEnhancedInterlacedFrameRate() {
+        let media = PlaybackMediaInformation(
+            width: 1920,
+            height: 1080,
+            scanMode: .interlaced,
+            sourceFrameRate: MediaRational(num: 25, den: 1),
+            outputFrameRate: 50,
+            isSmoothMotionEnhanced: true
+        )
+        let presentation = PlaybackMediaInformationPresentation(information: media)
+        XCTAssertEqual(presentation.visualResolutionText, "1920×1080i")
+        XCTAssertEqual(presentation.visualFrameRateText, "25 → 50 fps")
+        XCTAssertTrue(presentation.showsEnhancedFrameRateHighlight)
+
+        let request = PlaybackRequest(
+            sourceProfileID: UUID(),
+            channelID: "ch-1080i",
+            streamURL: URL(string: "https://example.invalid/live")!,
+            title: "测试高清频道"
+        )
+        let overlay = MacChannelInformationOverlay(
+            presentation: PlayerChannelPresentation(request: request, logoURL: nil, programmes: []),
+            mediaInformation: media,
+            onHide: {}
+        )
+        .frame(width: 360)
+        .environment(\.colorScheme, .dark)
+
+        let host = NSHostingView(rootView: overlay)
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 380, height: 180),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        window.appearance = NSAppearance(named: .darkAqua)
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+        XCTAssertGreaterThan(host.fittingSize.height, 0)
+    }
+
     #if !VPLAYER_MACOS_HEADLESS_TESTS
     func testApplicationDelegateReopensLibraryWhenMainWindowIsNotVisible() {
         let app = NSApplication.shared
