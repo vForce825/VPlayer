@@ -3,6 +3,7 @@
 // SPDX-FileComment: Apple App Store distribution is additionally permitted by LICENSE.APPSTORE-EXCEPTION.
 
 import SwiftUI
+import VPlayerCore
 import VPlayerPlayback
 
 /// The settings tab: picture settings plus the preferences that shape the
@@ -33,6 +34,18 @@ struct SettingsView: View {
                         PrivacyStatementView()
                     }
                     .accessibilityIdentifier("settings.privacy")
+                }
+                Section("关于") {
+                    HStack {
+                        Text("版本")
+                        Spacer()
+                        Text(AppVersionPresentation().displayText)
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                    }
+                    .focusable()
+                    .accessibilityElement(children: .combine)
+                    .accessibilityIdentifier("settings.version")
                 }
             }
             .navigationTitle("设置")

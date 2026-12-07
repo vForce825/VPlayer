@@ -4,6 +4,7 @@
 import AppKit
 import AVFoundation
 import CoreAudio
+import SwiftUI
 import XCTest
 #if !VPLAYER_MACOS_HEADLESS_TESTS
 @testable import VPlayer
@@ -415,6 +416,48 @@ final class MacPlatformTests: XCTestCase {
         XCTAssertFalse(MacApplicationState.isWindowVisiblyOnScreen(
             isVisible: false, isMiniaturized: false, isOnActiveSpace: true, occlusionState: .visible
         ))
+    }
+
+    func testMacPlayerSheetsDoNotInheritForcedDarkColorSchemeInLightWindow() async throws {
+        let dependencies = AppDependencies.uiTesting(playbackFixture: nil)
+        let state = MacApplicationState(dependenciesForTesting: dependencies)
+        let request = PlaybackRequest(
+            sourceProfileID: UUID(),
+            channelID: "ch-1",
+            streamURL: URL(string: "https://example.invalid/live")!,
+            title: "测试频道"
+        )
+        let session = MacPlaybackSession(
+            presentation: PlayerChannelPresentation(request: request, logoURL: nil, programmes: []),
+            dependencies: dependencies
+        )
+        state.showsProgrammes = true
+
+        var observedScheme: ColorScheme?
+        let view = MacPlayerView(
+            session: session,
+            state: state,
+            settings: dependencies.playbackSettings,
+            onProgrammeSheetColorSchemeForTesting: { observedScheme = $0 }
+        )
+        let host = NSHostingView(rootView: view)
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 800, height: 500),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        window.appearance = NSAppearance(named: .aqua)
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+        for _ in 0..<20 where observedScheme == nil {
+            try await Task.sleep(for: .milliseconds(25))
+            host.layoutSubtreeIfNeeded()
+        }
+
+        XCTAssertEqual(observedScheme, .light)
+        await session.close()
+        await state.shutdown()
     }
 
     #if !VPLAYER_MACOS_HEADLESS_TESTS

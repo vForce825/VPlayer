@@ -3,6 +3,7 @@
 // SPDX-FileComment: Apple App Store distribution is additionally permitted by LICENSE.APPSTORE-EXCEPTION.
 
 import SwiftUI
+import VPlayerCore
 import VPlayerPlayback
 
 struct IOSSettingsView: View {
@@ -24,6 +25,17 @@ struct IOSSettingsView: View {
                     Text("播放列表、节目单和设置保存在本机。VPlayer 不包含账号、广告或分析跟踪功能。")
                         .font(.footnote)
                     Link("在线隐私政策", destination: URL(string: "https://vplayerdemom3u.vercel.app/privacy.html")!)
+                }
+                Section("关于") {
+                    HStack {
+                        Text("版本")
+                        Spacer()
+                        Text(AppVersionPresentation().displayText)
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                    }
+                    .accessibilityElement(children: .combine)
+                    .accessibilityIdentifier("settings.version")
                 }
             }.navigationTitle("设置")
         }

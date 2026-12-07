@@ -16,6 +16,10 @@ final class AppBundleComplianceTests: XCTestCase {
         XCTAssertEqual(Bundle.main.bundleIdentifier, "com.vforce.vplayer")
         XCTAssertEqual(info["ITSAppUsesNonExemptEncryption"] as? Bool, false)
         XCTAssertEqual(PlaybackFoundation.contractVersion, 1)
+        let version = AppVersionPresentation(bundle: .main)
+        XCTAssertEqual(version.shortVersion, info["CFBundleShortVersionString"] as? String)
+        XCTAssertNotNil(version.shortVersion)
+        XCTAssertNotEqual(version.displayText, "未知")
 
         #if os(tvOS)
         XCTAssertEqual(VPlayerCore.deploymentTarget, "tvOS 27.0")
@@ -92,5 +96,43 @@ final class AppBundleComplianceTests: XCTestCase {
             })
             XCTAssertEqual(actual, expected, label)
         }
+    }
+
+    func testAppVersionPresentationFormatsMarketingVersionAndBuildNumber() {
+        XCTAssertEqual(
+            AppVersionPresentation(infoDictionary: [
+                "CFBundleShortVersionString": "2.1.5",
+                "CFBundleVersion": "1",
+            ]).displayText,
+            "2.1.5 (1)"
+        )
+        XCTAssertEqual(
+            AppVersionPresentation(infoDictionary: [
+                "CFBundleShortVersionString": "2.1.5",
+                "CFBundleVersion": "2.1.5",
+            ]).displayText,
+            "2.1.5"
+        )
+        XCTAssertEqual(
+            AppVersionPresentation(infoDictionary: [
+                "CFBundleShortVersionString": " 2.1.5 ",
+                "CFBundleVersion": "   ",
+            ]).displayText,
+            "2.1.5"
+        )
+        XCTAssertEqual(
+            AppVersionPresentation(infoDictionary: [
+                "CFBundleVersion": "42",
+            ]).displayText,
+            "42"
+        )
+        XCTAssertEqual(
+            AppVersionPresentation(infoDictionary: [:]).displayText,
+            "未知"
+        )
+        XCTAssertEqual(
+            AppVersionPresentation(infoDictionary: nil).displayText,
+            "未知"
+        )
     }
 }

@@ -11,6 +11,9 @@ struct MacPlayerView: View {
     @Bindable var state: MacApplicationState
     let settings: PlaybackSettingsStore
     var hasActiveRootSheet = false
+    #if DEBUG
+    var onProgrammeSheetColorSchemeForTesting: ((ColorScheme) -> Void)? = nil
+    #endif
     private var overlay: MacPlayerOverlayState { session.overlay }
     @State private var showsSettings = false
     @FocusState private var playerFocused: Bool
@@ -68,6 +71,15 @@ struct MacPlayerView: View {
             .animation(.easeInOut(duration: 0.2), value: overlay.controlsVisible)
             .animation(.easeInOut(duration: 0.2), value: overlay.informationVisible)
         }
+        .overlay(alignment: .topLeading) {
+            if let message = session.pictureInPicture.message {
+                Text(message).font(.caption).padding(10)
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
+                    .padding(16)
+                    .padding(.leading, overlay.sidebarVisible ? state.sidebar.width + 8 : 0)
+            }
+        }
+        .environment(\.colorScheme, .dark)
         .onAppear {
             if !overlay.sidebarVisible { playerFocused = true }
             reveal()
@@ -90,6 +102,9 @@ struct MacPlayerView: View {
                     ? state.model?.staleEPGCoverageEnd
                     : nil
             )
+            #if DEBUG
+            .background(ColorSchemeObserverForTesting(onResolve: onProgrammeSheetColorSchemeForTesting))
+            #endif
         }
         .sheet(isPresented: $showsSettings) {
             VStack(alignment: .leading, spacing: 16) {
@@ -110,15 +125,6 @@ struct MacPlayerView: View {
             updateHold()
             if message != nil { reveal() }
         }
-        .overlay(alignment: .topLeading) {
-            if let message = session.pictureInPicture.message {
-                Text(message).font(.caption).padding(10)
-                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
-                    .padding(16)
-                    .padding(.leading, overlay.sidebarVisible ? state.sidebar.width + 8 : 0)
-            }
-        }
-        .environment(\.colorScheme, .dark)
     }
     private func reveal() { overlay.interact(paused: session.model.isPaused) }
     private func updateHold() {
@@ -419,3 +425,15 @@ struct MacProgrammeGuideView: View {
         }
     }
 }
+
+#if DEBUG
+private struct ColorSchemeObserverForTesting: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let onResolve: ((ColorScheme) -> Void)?
+
+    var body: some View {
+        let _ = onResolve?(colorScheme)
+        Color.clear
+    }
+}
+#endif

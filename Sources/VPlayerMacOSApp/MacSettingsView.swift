@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // SPDX-FileComment: Apple App Store distribution is additionally permitted by LICENSE.APPSTORE-EXCEPTION.
 import SwiftUI
+import VPlayerCore
 import VPlayerPlayback
 
 struct MacSettingsView: View {
@@ -46,8 +47,11 @@ struct MacSettingsView: View {
         VStack(spacing: 12) {
             Image(systemName: "play.tv.fill").font(.system(size: 46)).foregroundStyle(.tint)
             Text("VPlayer").font(.title.bold())
-            Text("版本 \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.1") · macOS 27")
+            Text("版本 \(AppVersionPresentation().displayText)")
                 .foregroundStyle(.secondary)
+                .monospacedDigit()
+                .textSelection(.enabled)
+                .accessibilityIdentifier("settings.version")
             Text("播放源、频道和节目单保存在本机，VPlayer 不提供直播内容。")
                 .font(.caption).multilineTextAlignment(.center)
             Link("源代码与开源许可", destination: URL(string: "https://github.com/vForce825/VPlayer")!)
